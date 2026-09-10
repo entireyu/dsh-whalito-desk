@@ -1275,8 +1275,62 @@ mod tests {
         fs::write(pkg_dir.join("package.json"), r#"{"name":"@entireyu/dsh-webui-plus","version":"0.0.9"}"#).unwrap();
         assert!(sync_package_files(&profile).unwrap());
         let written = fs::read_to_string(pkg_dir.join("package.json")).unwrap();
-        assert!(written.contains("\"0.1.2\""), "应升级为内置版本：{written}");
+        // 内置版本从 PKGS 现取，避免每次提升 webui-plus 版本都要回来改这个字面量。
+        let builtin_ver = bundled_webui_plus_version();
+        assert!(
+            written.contains(&format!("\"{builtin_ver}\"")),
+            "应升级为内置版本 {builtin_ver}：{written}"
+        );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 内置插件的 `PLUGIN_VERSION` 必须与 package.json 的 version 一致：
+    /// 设置页显示的是前者，而托管同步的版本感知判定用的是后者。
+    #[test]
+    fn bundled_webui_plus_version_matches_package_json() {
+        let version = bundled_webui_plus_version();
+        let client = PKGS[1]
+            .files
+            .iter()
+            .find(|(n, _)| *n == "client.js")
+            .map(|(_, c)| *c)
+            .unwrap();
+        assert!(
+            client.contains(&format!("var PLUGIN_VERSION = '{version}';")),
+            "client.js 的 PLUGIN_VERSION 必须与 package.json 的 {version} 同步"
+        );
+    }
+
+    /// 产品决策：WebUI+ 的「对话锚点」（`showChatMap`）默认关闭。
+    /// 默认值藏在手写 bundle 的 `DEFAULT_SETTINGS` 里，没有任何运行时用例覆盖，
+    /// 这里把它钉住，避免后续改动悄悄改回默认开启。
+    #[test]
+    fn bundled_webui_plus_defaults_chat_map_off() {
+        let client = PKGS[1]
+            .files
+            .iter()
+            .find(|(n, _)| *n == "client.js")
+            .map(|(_, c)| *c)
+            .unwrap();
+        assert!(client.contains("showChatMap: false"), "对话锚点应默认关闭");
+        assert!(
+            !client.contains("showChatMap: true"),
+            "不应残留默认开启的写法"
+        );
+    }
+
+    /// 从内嵌 package.json 读 WebUI+ 版本（PKGS[1] = dsh-webui-plus）。
+    fn bundled_webui_plus_version() -> String {
+        let pkg = PKGS[1]
+            .files
+            .iter()
+            .find(|(n, _)| *n == "package.json")
+            .map(|(_, c)| *c)
+            .unwrap();
+        serde_json::from_str::<serde_json::Value>(pkg).unwrap()["version"]
+            .as_str()
+            .unwrap()
+            .to_string()
     }
 
     #[test]

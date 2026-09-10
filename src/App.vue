@@ -5,6 +5,7 @@ import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { dshOrigin, isWhalitoMessage, postToDsh, toPlain } from "./whalitoBridge";
 import LoadingScreen from "./LoadingScreen.vue";
 import type {
+  DshCompatInfo,
   DshPathView,
   DshPathsSnapshot,
   VersionsSnapshot,
@@ -22,6 +23,8 @@ interface EnvInfo {
   installPrefix: string | null;
   dshInstalled: boolean;
   dshVersion: string | null;
+  /** DSH 版本兼容状态（含桌宠使用的事件流协议）。 */
+  dshCompat: DshCompatInfo;
   nodeVersionOk: boolean;
   nodeTooOld: boolean;
   nvmFound: boolean;
@@ -666,6 +669,20 @@ async function installDsh() {
 // node_modules 里的原生模块，先删目录再重装会因文件锁导致半装/长耗时
 //（面板残留「旧版本 + 更新中」的根因）。失败抛错，由调用方 catch 兜底恢复。
 async function performDshUpdate() {
+  // 目标版本超出已验证区间时先确认：DSH 改签/删除契约（如事件流路径）不会报错，
+  // 只会让桌宠提醒等能力静默失效，因此升级前必须让用户知情。
+  if (latestVersion.value) {
+    const target = await invoke<DshCompatInfo>("dsh_version_compat", {
+      version: latestVersion.value,
+    }).catch(() => null);
+    if (target && target.status === "unverified-newer") {
+      const ok = window.confirm(
+        `DSH ${latestVersion.value} 高于鲸仔已验证上限 ${target.verifiedMax}，` +
+          `桌宠提醒等能力未经测试，可能不可用。\n\n仍要更新吗？`,
+      );
+      if (!ok) return;
+    }
+  }
   const wasRunning =
     server.value.phase === "running" || server.value.phase === "external";
   if (wasRunning) {
@@ -894,6 +911,12 @@ function buildVersions(): VersionsSnapshot {
         latestVersion.value !== null &&
         dshCurrent !== null &&
         latestVersion.value !== dshCurrent,
+      compat: env.value?.dshCompat ?? {
+        status: "unknown",
+        min: "",
+        verifiedMax: "",
+        protocol: "unknown",
+      },
     },
     whalito: whalitoVer.value
       ? toPlain(whalitoVer.value)
@@ -907,6 +930,39 @@ function buildVersions(): VersionsSnapshot {
         },
   };
 }
+
+/** DSH 版本兼容提示（null 表示无需提示）。避免用户升级到未验证版本后
+ *  桌宠提醒静默失效却无从判断。
+ *  未安装 DSH 时不提示：那是安装引导负责的状态，`unknown` 只表示「装了但版本号
+ *  认不出来」，把它当告警会在全新机器上长期挂着一条无意义的黄条。 */
+const dshCompatNotice = computed<string | null>(() => {
+  const c = env.value?.dshCompat;
+  if (!c || c.status === "ok") return null;
+  if (!env.value?.dshInstalled) return null;
+  const version = env.value?.dshVersion ?? "未知";
+  switch (c.status) {
+    case "below-min":
+      return `当前 DSH v${version} 低于鲸仔最低支持版本 v${c.min}，部分功能可能不可用。请更新 DSH。`;
+    case "unverified-newer":
+      return `当前 DSH v${version} 高于鲸仔已验证上限 v${c.verifiedMax}，桌宠提醒等能力未经测试，可能不可用。`;
+    case "unknown":
+      return `无法识别已安装的 DSH 版本（${version}），桌宠提醒等能力可能不可用。`;
+    default:
+      return null;
+  }
+});
+
+/** DSH 更新通道展示名。 */
+const dshChannelLabel = computed(() => {
+  switch (settings.value?.dshChannel) {
+    case "next":
+      return "预发布（next）";
+    case "alpha":
+      return "内测（alpha）";
+    default:
+      return "最新发布（latest）";
+  }
+});
 
 function pushSnapshot() {
   // 注意：必须 toPlain 去响应式——Vue reactive Proxy 过不了 postMessage
@@ -1869,6 +1925,13 @@ watch([installingDsh, whalitoUpdating, busy], maybeShowUpdateNotice);
               <p>
                 <span class="hint">DeepSeek Harness：</span>
                 <b>{{ env?.dshVersion ?? "未安装" }}</b>
+                <span
+                  v-if="dshCompatNotice"
+                  class="hint"
+                  :class="env?.dshCompat.status === 'below-min' ? 'bad' : 'warn'"
+                >
+                  · 兼容性：{{ dshCompatNotice }}
+                </span>
               </p>
               <p>
                 <span class="hint">服务器：</span>
@@ -1957,6 +2020,13 @@ watch([installingDsh, whalitoUpdating, busy], maybeShowUpdateNotice);
       </div>
       <p v-if="notice" class="banner notice">{{ notice }}</p>
       <p v-if="busy" class="banner busy">⏳ {{ busy }}</p>
+      <p
+        v-if="dshCompatNotice"
+        class="banner"
+        :class="env?.dshCompat.status === 'below-min' ? 'error' : 'notice'"
+      >
+        {{ dshCompatNotice }}
+      </p>
 
       <!-- 整页两列 3:2。左列(3)：三状态卡（一行三张）在上 → 操作按钮在下 → 运行日志；
            右列(2)：单列=插件管理 / 插件市场 / 关于。 -->
@@ -2171,7 +2241,10 @@ watch([installingDsh, whalitoUpdating, busy], maybeShowUpdateNotice);
             </div>
             <div class="about-versions">
               <span class="hint">DeepSeek Harness：v{{ env?.dshVersion ?? "未安装" }}</span>
-              <span class="hint">通道：{{ settings?.dshChannel === "next" ? "预发布（next）" : "稳定（latest）" }}</span>
+              <span class="hint">通道：{{ dshChannelLabel }}</span>
+              <span v-if="env?.dshCompat" class="hint">
+                事件流：{{ env.dshCompat.protocol === "legacy-events" ? "旧版（legacy-events）" : "新版（remote-mux）" }}
+              </span>
             </div>
             <div class="row">
               <button class="primary" @click="runWizard">重新运行安装引导</button>

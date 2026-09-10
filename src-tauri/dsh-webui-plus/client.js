@@ -17,7 +17,7 @@
 //      恢复路径 = 在新会话中分支。
 //   6. 对话页左侧用户消息锚点条：在对话滚动容器左缘固定一根细竖条，一条用户
 //      消息（user/steering）= 一根等距横条；视口顶部那条用户消息的横条最长，
-//      点击横条平滑滚动到对应消息（可在设置中开关，默认开）。
+//      点击横条平滑滚动到对应消息（可在设置中开关，默认关）。
 // （编辑重发不实现：DSH 原生 fork 已覆盖该需求，保留默认行为。）
 //
 // 数据来源（与 shipped 插件同款，均为客户端已有接口）：
@@ -58,7 +58,7 @@
       // ── 设置（localStorage + 页内事件）──────────────────────────────────────
       var LS_KEY = 'whalito.dsh-webui-plus.settings';
       var SETTINGS_EVENT = 'dsh-webui-plus:settings';
-      var DEFAULT_SETTINGS = { showProvider: true, showDetailedError: false, showTurnStats: false, showArchives: true, showArchiveCount: false, showChatMap: true };
+      var DEFAULT_SETTINGS = { showProvider: true, showDetailedError: false, showTurnStats: false, showArchives: true, showArchiveCount: false, showChatMap: false };
 
       function loadSettings() {
         try {
@@ -710,7 +710,7 @@
       // ── 功能 5：设置页（settings.section）+ 鲸仔推荐位 ───────────────────────
       // ── 功能 4：设置页（settings.section）+ 鲸仔推荐位 ───────────────────────
       // 插件版本（与 package.json version 同步；发布新版本时两处需一致）。
-      var PLUGIN_VERSION = '0.1.2';
+      var PLUGIN_VERSION = '0.1.3';
       var PLUGIN_GITHUB = 'https://github.com/entireyu/dsh-webui-plus';
       // 自绘 Switch 开关（DSH 前端无原生 Switch 组件，需自绘）：
       //   - 语义：<button role="switch" aria-checked>，轨道 + 滑块，CSS transition

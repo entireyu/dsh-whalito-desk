@@ -47,9 +47,15 @@ interface PetNotice {
 interface PetAlert {
   kind: "approval" | "question" | "system";
   key: string;
-  rpcId: string;
+  /** 旧协议（DSH ≤ 0.1.1-rc.2）的应答凭据；新协议下为空。 */
+  rpcId?: string;
   sessionId: string;
+  /** 旧协议：approval/requested 帧的 approvalId。 */
   approvalId?: string;
+  /** 新协议（DSH > 0.1.1-rc.2）：waterfall 帧的 eventId。 */
+  eventId?: string;
+  /** 新协议：$events 逻辑流 ready 帧下发的 clientId。 */
+  clientId?: string;
   toolName?: string;
   reason?: string;
   questions?: unknown;
@@ -387,16 +393,26 @@ async function open(sessionId: string | null) {
 }
 
 async function respond(a: PetAlert | null, outcome: "allowed-once" | "rejected") {
-  if (!a?.approvalId) return;
+  if (!a) return;
+  // 两套协议凭据二选一：新协议用 clientId + eventId，旧协议用 rpcId + approvalId。
+  const modern = Boolean(a.clientId && a.eventId);
+  const legacy = Boolean(a.rpcId && a.approvalId);
+  if (!modern && !legacy) return;
   try {
     await invoke("pet_respond", {
-      rpcId: a.rpcId,
       sessionId: a.sessionId,
-      approvalId: a.approvalId,
       outcome,
+      clientId: a.clientId ?? null,
+      eventId: a.eventId ?? null,
+      rpcId: a.rpcId ?? null,
+      approvalId: a.approvalId ?? null,
     });
+    // 本机应答后必须自己撤下气泡：新协议下 Host 只把 `cancel` 发给**其余**客户端
+    // （应答方已被移出该事件的下发集合），桌宠收不到那次撤回；旧协议的
+    // `approval/resolved` 依旧会再清一次，这里重复清除是幂等的。
+    clearAlert(a.key);
   } catch {
-    /* 忽略（可能是已过期 / 服务器未运行） */
+    /* 忽略（可能是已过期 / 服务器未运行）；保留气泡以便重试 */
   }
 }
 

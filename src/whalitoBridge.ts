@@ -28,11 +28,25 @@ export interface WhalitoStatus {
   pid: number | null;
 }
 
-/** DSH 版本行（当前/最新/是否有更新）。 */
+/** DSH 版本兼容状态（Rust `state::DshCompatInfo`，随环境检测下发）。 */
+export interface DshCompatInfo {
+  /** ok：落在已验证区间；below-min：低于最低支持版本；
+   *  unverified-newer：高于鲸仔已验证上限；unknown：版本缺失或不可解析。 */
+  status: "ok" | "below-min" | "unverified-newer" | "unknown";
+  /** 最低支持的 DSH 版本。 */
+  min: string;
+  /** 鲸仔已验证到的最高 DSH 版本（含）。 */
+  verifiedMax: string;
+  /** 桌宠使用的事件流协议：remote-mux（≥0.1.2-alpha.1）/ legacy-events（≤0.1.1-rc.2）。 */
+  protocol: "remote-mux" | "legacy-events" | string;
+}
+
+/** DSH 版本行（当前/最新/是否有更新 + 兼容状态）。 */
 export interface DshVersionInfo {
   current: string | null;
   latest: string | null;
   updateAvailable: boolean;
+  compat: DshCompatInfo;
 }
 
 /** 鲸仔版本行（附测试标记、下载页地址与自动更新可用性）。 */

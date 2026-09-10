@@ -65,6 +65,12 @@ const childWindow = {
   removeEventListener() {},
   setInterval: () => 0,   // 测试环境忽略重试定时器
   clearInterval: () => {},
+  // bundle 在 factory 执行期会注册 window/document 事件监听（含鲸仔内嵌分支），
+  // 桩环境必须提供，否则 factory 抛错。
+  setTimeout: () => 0,
+  clearTimeout: () => {},
+  navigator: {},
+  document: { addEventListener() {}, removeEventListener() {}, activeElement: null },
   console,
 };
 new Function("window", clientJs)(childWindow);

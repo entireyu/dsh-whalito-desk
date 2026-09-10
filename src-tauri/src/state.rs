@@ -109,12 +109,15 @@ fn default_dsh_channel() -> String {
     "latest".to_string()
 }
 
-/// DSH 版本偏好归一化：仅 "next" 视为预发布通道，其余（含空串/脏值）一律 latest。
+/// DSH 版本偏好归一化：识别 npm 上实际存在的三条通道，其余（含空串/脏值）一律 latest。
+///
+/// 注意 `latest` 在 DSH 上是「最新发布」而非「稳定版」——npm 实测 `latest` 与
+/// `next` 可以同时指向同一个预发布版本（如 0.1.5-rc.1），因此默认通道也会拿到 rc。
 pub fn normalize_dsh_channel(v: &str) -> &'static str {
-    if v.trim() == "next" {
-        "next"
-    } else {
-        "latest"
+    match v.trim() {
+        "next" => "next",
+        "alpha" => "alpha",
+        _ => "latest",
     }
 }
 
@@ -164,6 +167,8 @@ pub struct EnvInfo {
     pub dsh_installed: bool,
     pub dsh_version: Option<String>,
     pub dsh_bin: Option<String>,
+    /// DSH 版本兼容状态（含桌宠应使用的事件流协议），供面板给出明确提示。
+    pub dsh_compat: DshCompatInfo,
     /// 是否已安装且版本 >= MIN_NODE_VERSION。
     pub node_version_ok: bool,
     /// 是否已安装但版本不可用（缺失 / 解析失败 / 低于最低版本）。
@@ -194,6 +199,7 @@ impl Default for EnvInfo {
             dsh_installed: false,
             dsh_version: None,
             dsh_bin: None,
+            dsh_compat: dsh_compat(None),
             node_version_ok: false,
             node_too_old: false,
             nvm_found: false,
@@ -226,6 +232,228 @@ pub fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
         .and_then(|p| p.parse::<u64>().ok())
         .unwrap_or(0);
     Some((major, minor, patch))
+}
+
+// ==================== DSH 版本比较与兼容门槛 ====================
+//
+// DSH 长期只用预发布版本号发布（0.1.0-rc.8 / 0.1.5-rc.1 …），而上面的
+// `parse_semver` 会**丢弃预发布段**（0.1.5-rc.1 与 0.1.5-alpha.2 都得到 (0,1,5)），
+// 无法支撑兼容性判断。这里按 semver 2.0.0 的预发布比较规则单独实现一份：
+//   1. 主版本相同时，有预发布段者更小（0.1.5-rc.1 < 0.1.5）；
+//   2. 预发布段按 `.` 逐段比较：数字段按数值、字母数字段按字典序；
+//   3. 数字段 < 字母数字段（0.1.5-1 < 0.1.5-alpha）；
+//   4. 前缀全同则段数少者更小（0.1.5-alpha < 0.1.5-alpha.1）。
+
+/// 预发布标识符。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreId {
+    Num(u64),
+    Alpha(String),
+}
+
+/// 可比较的 DSH 版本号。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DshVersion {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    /// 预发布标识符；空表示正式版本。
+    pub pre: Vec<PreId>,
+}
+
+impl std::fmt::Display for DshVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)?;
+        if !self.pre.is_empty() {
+            let segs: Vec<String> = self
+                .pre
+                .iter()
+                .map(|p| match p {
+                    PreId::Num(n) => n.to_string(),
+                    PreId::Alpha(s) => s.clone(),
+                })
+                .collect();
+            write!(f, "-{}", segs.join("."))?;
+        }
+        Ok(())
+    }
+}
+
+fn cmp_pre(a: &PreId, b: &PreId) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (PreId::Num(x), PreId::Num(y)) => x.cmp(y),
+        (PreId::Alpha(x), PreId::Alpha(y)) => x.cmp(y),
+        // 数字标识符恒小于字母数字标识符。
+        (PreId::Num(_), PreId::Alpha(_)) => Ordering::Less,
+        (PreId::Alpha(_), PreId::Num(_)) => Ordering::Greater,
+    }
+}
+
+impl Ord for DshVersion {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        self.major
+            .cmp(&other.major)
+            .then_with(|| self.minor.cmp(&other.minor))
+            .then_with(|| self.patch.cmp(&other.patch))
+            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
+                // 正式版本 > 同主版本的预发布。
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => {
+                    for (a, b) in self.pre.iter().zip(other.pre.iter()) {
+                        let ord = cmp_pre(a, b);
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    // 前缀全同：段数少者更小。
+                    self.pre.len().cmp(&other.pre.len())
+                }
+            })
+    }
+}
+
+impl PartialOrd for DshVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// 解析 DSH 版本号（`v0.1.5-rc.1` / `0.1.5` / `0.1.2-alpha.1`）。
+/// 忽略 `+build` 元数据；无法解析（含 `latest` 之类的 dist-tag）时返回 None。
+pub fn parse_dsh_version(v: &str) -> Option<DshVersion> {
+    let s = v.trim().trim_start_matches('v');
+    // build 元数据不参与比较。
+    let s = s.split('+').next().unwrap_or(s);
+    if s.is_empty() {
+        return None;
+    }
+    let (core, pre) = match s.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (s, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let pre = match pre {
+        None => Vec::new(),
+        // 尾随 '-'（`0.1.5-`）不是合法 semver：拒绝而不是当成正式版本。
+        Some("") => return None,
+        Some(p) => {
+            let mut ids = Vec::new();
+            for seg in p.split('.') {
+                if seg.is_empty() || !seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                    return None;
+                }
+                // 全数字段按数值比较；注意前导零在 semver 中是非法数字段。
+                match seg.parse::<u64>() {
+                    Ok(n) if !(seg.len() > 1 && seg.starts_with('0')) => ids.push(PreId::Num(n)),
+                    _ => ids.push(PreId::Alpha(seg.to_string())),
+                }
+            }
+            ids
+        }
+    };
+    Some(DshVersion {
+        major,
+        minor,
+        patch,
+        pre,
+    })
+}
+
+/// 桌宠「旧事件流」协议可用上限：DSH ≤ 此版本才有
+/// `/api/events.mux` + `/api/events.host`（`0.1.2-alpha.1` 起被 `/api/remote.mux` 取代）。
+pub const DSH_LEGACY_EVENTS_MAX: &str = "0.1.1-rc.2";
+/// 鲸仔本次验证过的 DSH 版本下限（含）。
+pub const DSH_MIN_SUPPORTED: &str = "0.1.1-rc.2";
+/// 鲸仔本次验证过的 DSH 版本上限（含）；高于此值属未验证区间。
+pub const DSH_VERIFIED_MAX: &str = "0.1.5-rc.1";
+
+/// 桌宠应使用的事件流协议。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DshEventProtocol {
+    /// `/api/remote.mux` 单条多路复用 WebSocket + `$events` 逻辑流。
+    RemoteMux,
+    /// `/api/events.mux` + `/api/events.host` 两条旧下行流。
+    LegacyEvents,
+}
+
+impl DshEventProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DshEventProtocol::RemoteMux => "remote-mux",
+            DshEventProtocol::LegacyEvents => "legacy-events",
+        }
+    }
+}
+
+/// DSH 版本兼容状态（随 EnvInfo 下发到面板）。
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DshCompatInfo {
+    /// ok / below-min / unverified-newer / unknown
+    pub status: String,
+    pub min: String,
+    pub verified_max: String,
+    /// remote-mux / legacy-events / unknown —— 桌宠使用的事件流协议。
+    pub protocol: String,
+}
+
+/// 依据已安装的 DSH 版本推导兼容状态与事件流协议。
+pub fn dsh_compat(version: Option<&str>) -> DshCompatInfo {
+    let min = DSH_MIN_SUPPORTED.to_string();
+    let verified_max = DSH_VERIFIED_MAX.to_string();
+    let unknown = |protocol: DshEventProtocol| DshCompatInfo {
+        status: "unknown".to_string(),
+        min: min.clone(),
+        verified_max: verified_max.clone(),
+        protocol: protocol.as_str().to_string(),
+    };
+
+    let Some(raw) = version else {
+        // 未安装 / 未检测到版本：协议交回给运行时兜底（先试新协议）。
+        return unknown(DshEventProtocol::RemoteMux);
+    };
+    let Some(v) = parse_dsh_version(raw) else {
+        return unknown(DshEventProtocol::RemoteMux);
+    };
+    let (Some(lo), Some(hi)) = (
+        parse_dsh_version(DSH_MIN_SUPPORTED),
+        parse_dsh_version(DSH_VERIFIED_MAX),
+    ) else {
+        return unknown(DshEventProtocol::RemoteMux);
+    };
+    DshCompatInfo {
+        status: if v < lo {
+            "below-min"
+        } else if v > hi {
+            "unverified-newer"
+        } else {
+            "ok"
+        }
+        .to_string(),
+        min,
+        verified_max,
+        protocol: dsh_event_protocol(raw).as_str().to_string(),
+    }
+}
+
+/// 依据 DSH 版本选择桌宠事件流协议；版本不可解析时默认新协议（握手失败再回退旧协议）。
+pub fn dsh_event_protocol(version: &str) -> DshEventProtocol {
+    match (parse_dsh_version(version), parse_dsh_version(DSH_LEGACY_EVENTS_MAX)) {
+        (Some(v), Some(max)) if v > max => DshEventProtocol::RemoteMux,
+        (Some(_), Some(_)) => DshEventProtocol::LegacyEvents,
+        // 解析失败：先试新协议，由连接结果兜底。
+        _ => DshEventProtocol::RemoteMux,
+    }
 }
 
 pub fn run_output(program: &str, args: &[&str]) -> Result<String, String> {
@@ -1044,6 +1272,7 @@ pub fn detect_env(node_dir: Option<&str>) -> EnvInfo {
         npm_prefix,
         install_prefix,
         dsh_installed: dsh_bin_path.is_some(),
+        dsh_compat: dsh_compat(dsh_version.as_deref()),
         dsh_version,
         dsh_bin: dsh_bin_path.map(|p| p.to_string_lossy().to_string()),
         node_version_ok,
@@ -1394,10 +1623,80 @@ mod tests {
     fn normalizes_dsh_channel() {
         assert_eq!(normalize_dsh_channel("next"), "next");
         assert_eq!(normalize_dsh_channel(" next "), "next");
+        assert_eq!(normalize_dsh_channel("alpha"), "alpha");
+        assert_eq!(normalize_dsh_channel(" alpha "), "alpha");
         assert_eq!(normalize_dsh_channel("latest"), "latest");
         assert_eq!(normalize_dsh_channel(""), "latest");
         assert_eq!(normalize_dsh_channel("beta"), "latest");
         assert_eq!(normalize_dsh_channel("NEXT"), "latest");
+        assert_eq!(normalize_dsh_channel("ALPHA"), "latest");
+    }
+
+    // ---------- DSH 版本比较与兼容门槛 ----------
+
+    fn v(s: &str) -> DshVersion {
+        parse_dsh_version(s).unwrap_or_else(|| panic!("应能解析 {s}"))
+    }
+
+    #[test]
+    fn parses_plain_and_prerelease_versions() {
+        assert_eq!(v("0.1.5").to_string(), "0.1.5");
+        assert_eq!(v("v0.1.5-rc.1").to_string(), "0.1.5-rc.1");
+        assert_eq!(v(" 0.1.2-alpha.1 ").to_string(), "0.1.2-alpha.1");
+        // build 元数据不参与比较，但仍可解析。
+        assert_eq!(v("0.1.5-rc.1+build.7").to_string(), "0.1.5-rc.1");
+        assert!(parse_dsh_version("latest").is_none());
+        assert!(parse_dsh_version("").is_none());
+        assert!(parse_dsh_version("0.1").is_some());
+        assert!(parse_dsh_version("0.1.2.3").is_none());
+        // 尾随 '-' 不是合法 semver。
+        assert!(parse_dsh_version("0.1.5-").is_none());
+        assert!(parse_dsh_version("0.1.5-rc..1").is_none());
+    }
+
+    #[test]
+    fn orders_prereleases_per_semver() {
+        // 主要版本决定大小。
+        assert!(v("0.1.1-rc.2") < v("0.1.2-alpha.1"));
+        assert!(v("0.1.2-alpha.1") < v("0.1.3-alpha.2"));
+        // 预发布段字典序：alpha < rc；数字段 < 字母段。
+        assert!(v("0.1.5-alpha.2") < v("0.1.5-rc.1"));
+        assert!(v("0.1.5-1") < v("0.1.5-alpha"));
+        // 段数少者更小。
+        assert!(v("0.1.5-alpha") < v("0.1.5-alpha.1"));
+        // 正式版本大于同主版本的预发布。
+        assert!(v("0.1.5-rc.1") < v("0.1.5"));
+        // 等值。
+        assert_eq!(v("0.1.5-rc.1"), v("v0.1.5-rc.1"));
+    }
+
+    #[test]
+    fn picks_event_protocol_by_version() {
+        // 0.1.1-rc.2 及以前：旧的两条下行流。
+        assert_eq!(dsh_event_protocol("0.1.0-rc.7"), DshEventProtocol::LegacyEvents);
+        assert_eq!(dsh_event_protocol("0.1.1-rc.1"), DshEventProtocol::LegacyEvents);
+        assert_eq!(dsh_event_protocol("0.1.1-rc.2"), DshEventProtocol::LegacyEvents);
+        // 0.1.2-alpha.1 起：统一的 remote.mux。
+        assert_eq!(dsh_event_protocol("0.1.2-alpha.1"), DshEventProtocol::RemoteMux);
+        assert_eq!(dsh_event_protocol("0.1.3-alpha.2"), DshEventProtocol::RemoteMux);
+        assert_eq!(dsh_event_protocol("0.1.5-rc.1"), DshEventProtocol::RemoteMux);
+        // 不可解析：默认新协议，靠握手失败兜底。
+        assert_eq!(dsh_event_protocol("latest"), DshEventProtocol::RemoteMux);
+    }
+
+    #[test]
+    fn derives_compat_status() {
+        assert_eq!(dsh_compat(Some("0.1.5-rc.1")).status, "ok");
+        assert_eq!(dsh_compat(Some("0.1.1-rc.2")).status, "ok");
+        assert_eq!(dsh_compat(Some("0.1.0-rc.8")).status, "below-min");
+        assert_eq!(dsh_compat(Some("0.1.5-alpha.2")).status, "ok");
+        assert_eq!(dsh_compat(Some("0.2.0")).status, "unverified-newer");
+        assert_eq!(dsh_compat(Some("0.1.6")).status, "unverified-newer");
+        assert_eq!(dsh_compat(None).status, "unknown");
+        assert_eq!(dsh_compat(Some("latest")).status, "unknown");
+        // compat 里同时带出协议，便于面板/排查。
+        assert_eq!(dsh_compat(Some("0.1.5-rc.1")).protocol, "remote-mux");
+        assert_eq!(dsh_compat(Some("0.1.1-rc.2")).protocol, "legacy-events");
     }
 
     #[test]

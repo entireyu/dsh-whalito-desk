@@ -126,6 +126,7 @@ pub fn run() {
             commands::install_dsh,
             commands::update_dsh,
             commands::verify_dsh,
+            commands::dsh_version_compat,
             commands::check_latest_version,
             commands::start_server,
             commands::stop_server,

@@ -742,6 +742,14 @@ pub async fn verify_dsh(st: State<'_, AppState>) -> Result<String, String> {
         .map_err(|e| e.to_string())?
 }
 
+/// 判断某个**目标** DSH 版本（如待升级到的 npm `latest` / `next` / `alpha`）
+/// 是否落在鲸仔已验证区间。供面板在「更新到新版本」前给出未验证提示；
+/// 复用 `state::dsh_compat` 的预发布感知比较器，避免前端重复实现 semver 规则。
+#[tauri::command]
+pub fn dsh_version_compat(version: String) -> state::DshCompatInfo {
+    state::dsh_compat(Some(&version))
+}
+
 /// 查询 DSH 最新版本（`npm view <spec> version`，走所选镜像源）。
 /// 任何一步失败（无 node / 无 npm / 网络错误）返回 None；供设置分区检查与
 /// 后台每小时更新通知共用。

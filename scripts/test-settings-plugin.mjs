@@ -18,10 +18,44 @@ assert.equal(manifest.exports["./client"], "./client.js");
 assert.equal(manifest.exports["./package.json"], "./package.json");
 console.log("ok: package.json 契约（dsh.client + exports）");
 
+/** 一个最小的事件目标桩（window / document 共用）。 */
+function listenerTarget() {
+  const listeners = new Map();
+  return {
+    listeners,
+    addEventListener: (type, fn) => {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener: (type, fn) => {
+      const list = listeners.get(type);
+      if (!list) return;
+      const i = list.indexOf(fn);
+      if (i >= 0) list.splice(i, 1);
+    },
+  };
+}
+
+/**
+ * 浏览器 API 桩：client.js 在 factory 执行期（即 `handoff.factory(require)`）就会
+ * 注册事件监听——`window.addEventListener('message'/'contextmenu'/…)`，以及在
+ * 鲸仔内嵌分支里对 `document` 的监听。伪造环境必须提供这些，否则 factory 直接抛错。
+ */
+function browserStubs() {
+  return {
+    ...listenerTarget(),
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    navigator: {},
+    document: { ...listenerTarget(), activeElement: null },
+  };
+}
+
 /** 在伪造的 window 环境中执行 bundle，捕获 __ModuleLoader__.load 交接件。 */
 function loadIn(fakeWindow) {
   const captured = { handoff: null };
   const w = Object.assign(
+    browserStubs(),
     { __ModuleLoader__: { load: (handoff) => { captured.handoff = handoff; } } },
     fakeWindow,
   );
@@ -32,8 +66,11 @@ function loadIn(fakeWindow) {
 }
 
 // React / jsx-runtime 桩：组件渲染路径不依赖真实 React。
+// 冒烟脚本直接调用函数组件（不经真实 renderer），因此 hooks 只需返回可用的桩值。
+// 目前 client.js 用到 useState / useRef / useEffect —— 新增 hook 时在此补齐。
 const reactStub = {
   useState: (init) => [init, () => {}],
+  useRef: (init) => ({ current: init ?? null }),
   useEffect: () => {},
 };
 const requireStub = (spec) => {

@@ -1,14 +1,23 @@
 //! 桌宠（Whalito Desktop Pet）：读取 Harness 会话状态并在需要用户确认时提醒。
 //!
-//! 通过 Harness 暴露的 `/api` JSON-RPC 风格 HTTP 接口 + `/api/events.mux` /
-//! `/api/events.host` 两条 WebSocket 下行流，把“正在运行的任务 / 目标 / 待办”
-//! 与“待处理的审批（approval）与提问（question）”投影到 pet 窗口。
+//! 会话清单走 Harness 的 `/api` unary RPC（`session/list`）。事件下行按 DSH 版本
+//! 使用**两套协议之一**：
 //!
-//! 网络路径全部走本机 loopback（`127.0.0.1`），满足 Harness 的 `/api` 信任栅栏，
-//! 因此无需鉴权，也绕开了 Tauri WebView 的 Origin/CORS 限制。
+//! - `DSH > 0.1.1-rc.2`（含 0.1.5-rc.1）：单条 WebSocket `/api/remote.mux`，
+//!   在其中打开 `$events` 逻辑流；审批/提问以 `waterfall` 帧下发，应答走
+//!   `POST /api/$events/result`。
+//! - `DSH <= 0.1.1-rc.2`：旧的两条 WebSocket `/api/events.mux` + `/api/events.host`，
+//!   应答走 `POST /api/respond`。
+//!
+//! 版本不可解析时先用新协议，握手拿不到 `ready` 再回退旧协议（见
+//! [`PetProtocol`]）。协议选择依据 `state::dsh_event_protocol`。
+//!
+//! 网络路径全部走本机 loopback（`127.0.0.1`），满足 Harness 的 `/api` 信任栅栏。
+//! 注意 DSH 自 0.1.2 起 `/api` 一律要求浏览器会话 cookie（未认证回 401），
+//! 因此握手与 WS 升级都要带上鲸仔捕获的 `dsh-auth-*` cookie。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,7 +25,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::state::{self, AppState};
+use crate::state::{self, AppState, DshEventProtocol};
 
 /// 轮询间隔（秒）。
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -186,6 +195,20 @@ fn ws_base(base: &str) -> String {
     }
 }
 
+/// 拼一条 `/api` WebSocket 地址。
+///
+/// `base` 来自 `state::clean_url`（它 `trim_end_matches('/')`，因此**没有**尾斜杠），
+/// 这里统一补上路径分隔符。直接写 `format!("{}api/...", ws_base(base))` 会拼出
+/// `ws://127.0.0.1:3080api/remote.mux` 这种非法地址：`3080api` 既不是端口也不是主机名，
+/// tungstenite 的握手请求构造/连接必然失败，而失败是静默的（只有退避重连）。
+fn api_ws_url(base: &str, api_path: &str) -> String {
+    format!(
+        "{}/{}",
+        ws_base(base).trim_end_matches('/'),
+        api_path.trim_start_matches('/')
+    )
+}
+
 /// 向 Harness 发送一次 unary RPC（POST 指定的 `/api` 路径），返回解析后的响应 JSON。
 /// DSH ≥ 0.1.2 的 /api 需要会话 cookie，握手成功后由调用方随 base 一并传入。
 fn rpc_call(
@@ -313,8 +336,10 @@ pub fn clear_notice(app: &AppHandle) {
     }
 }
 
-/// 处理一条 mux/host 流帧：审批 / 提问 → 告警；其余忽略（状态由轮询覆盖）。
-fn handle_stream_frame(app: &AppHandle, text: &str) {
+/// 处理一条**旧协议**（`/api/events.mux` / `/api/events.host`）流帧：
+/// 审批 / 提问 → 告警；其余忽略（状态由轮询覆盖）。
+/// 仅 `DSH <= 0.1.1-rc.2` 会走到这里。
+fn handle_legacy_stream_frame(app: &AppHandle, text: &str) {
     let Ok(v) = serde_json::from_str::<Value>(text) else {
         return;
     };
@@ -430,6 +455,115 @@ fn handle_stream_frame(app: &AppHandle, text: &str) {
     }
 }
 
+/// 处理一条**新协议**（`/api/remote.mux` 的 `$events` 逻辑流）业务帧。
+///
+/// `value` 是解包后的下行帧（`packages/api/gateway/src/stream-protocol.ts`）：
+/// - `{type:"emit", event, args}` —— 普通通知，`args` 是数组。
+/// - `{type:"waterfall", event, eventId, agentId, request}` —— 可应答请求。
+/// - `{type:"cancel", eventId}` —— 其他客户端已抢先应答，撤回本机告警。
+///
+/// `ready` 帧在 [`spawn_remote_mux_stream`] 里处理（只为取 clientId）。
+fn handle_remote_mux_frame(app: &AppHandle, client_id: &str, value: &Value) {
+    let Some(frame_type) = value.get("type").and_then(|x| x.as_str()) else {
+        return;
+    };
+    match frame_type {
+        "waterfall" => {
+            let Some(event) = value.get("event").and_then(|x| x.as_str()) else {
+                return;
+            };
+            let Some(event_id) = value
+                .get("eventId")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+            else {
+                return;
+            };
+            // 新帧没有 sessionId，只有 agentId；DSH 里 agent id 即 session id
+            // （`ctx.agents.get(session.id)`），因此直接当会话 id 用。
+            let session_id = value
+                .get("agentId")
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            let request = value.get("request").cloned().unwrap_or_else(|| json!({}));
+            match event {
+                "approval/request" => {
+                    let alert = json!({
+                        "kind": "approval",
+                        "key": event_id,
+                        "eventId": event_id,
+                        "clientId": client_id,
+                        "sessionId": session_id,
+                        "toolName": request.get("toolName"),
+                        "reason": request.get("reason"),
+                    });
+                    pet_log("pet alert: approval/request (remote.mux)");
+                    let _ = app.emit("pet-alert", &alert);
+                }
+                "user-questions/request" => {
+                    let alert = json!({
+                        "kind": "question",
+                        "key": event_id,
+                        "eventId": event_id,
+                        "clientId": client_id,
+                        "sessionId": session_id,
+                        "questions": request.get("questions"),
+                    });
+                    pet_log("pet alert: user-questions/request (remote.mux)");
+                    let _ = app.emit("pet-alert", &alert);
+                }
+                _ => {}
+            }
+        }
+        // 别的客户端（通常是内嵌的 DSH 页面）抢先应答 → 撤回本机告警。
+        // 等价于旧协议的 `approval/resolved` / `question/resolved`。
+        "cancel" => {
+            if let Some(event_id) = value
+                .get("eventId")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                let _ = app.emit("pet-alert-clear", event_id);
+            }
+        }
+        "emit" => {
+            let Some(event) = value.get("event").and_then(|x| x.as_str()) else {
+                return;
+            };
+            if event != "api-session/error" {
+                return;
+            }
+            // 替代旧协议里 `session/event` 的 turn/end reason=error：
+            // Agent 出错（含模型调用失败）时的即时「任务失败」通知。
+            let session_id = value
+                .get("args")
+                .and_then(|a| a.as_array())
+                .and_then(|a| a.first())
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            if session_id.is_empty() {
+                return;
+            }
+            app.state::<AppState>()
+                .pet_failed_sessions
+                .lock()
+                .unwrap()
+                .insert(session_id.to_string());
+            let (title, goal) = session_title_goal(app, session_id);
+            pet_log("pet notice: failed (api-session/error)");
+            set_notice(
+                app,
+                PetNotice {
+                    kind: "failed".to_string(),
+                    title,
+                    goal,
+                },
+            );
+        }
+        _ => {}
+    }
+}
+
 /// 从最近一次桌宠快照里取会话的标题与目标（失败通知的上下文文案）。
 fn session_title_goal(app: &AppHandle, session_id: &str) -> (Option<String>, Option<String>) {
     let snapshot = app.state::<AppState>().pet_snapshot.lock().unwrap().clone();
@@ -449,9 +583,97 @@ fn session_title_goal(app: &AppHandle, session_id: &str) -> (Option<String>, Opt
     (None, None)
 }
 
-/// 一条 WebSocket 下行流（mux 或 host）。断线后指数退避重连。
-/// DSH ≥ 0.1.2 的流式握手校验会话 cookie，能带上时随握手头一起发。
-fn spawn_stream(
+/// 新协议 `$events` 逻辑流的 streamId（本机自定义，仅需在这条物理连接内唯一）。
+const REMOTE_MUX_STREAM_ID: &str = "whalito-events";
+
+/// 新协议的开流消息：在 `/api/remote.mux` 上打开 `$events` 逻辑流。
+///
+/// 网关要求 payload **恰好**是一个空的 `args` 对象（多个字段或非空对象会被
+/// `gateway/arguments-invalid` 拒绝），因此这里写死成常量。
+const REMOTE_MUX_OPEN: &str = r#"{"type":"open","streamId":"whalito-events","endpoint":"$events","payload":{"args":{}}}"#;
+
+/// 新协议流的健康反馈（版本不可解析时用于兜底切换协议）。
+#[derive(Default)]
+struct RemoteMuxFeedback {
+    /// 是否收到过 `ready` 帧（证明 `$events` 逻辑流已建立）。
+    ready: AtomicBool,
+    /// 「已连接但始终拿不到 ready」的次数——旧版 DSH 上的典型表现。
+    failures: AtomicU32,
+}
+
+/// 建立一条带可选会话 cookie 的 WebSocket，连接存活期间把文本帧交给 `on_text`
+/// （返回 `false` 表示要求主动断流以便重连）。
+///
+/// `open_message` 非空时在连接成功后立刻发出（新协议的开流信封）。
+/// 返回是否成功建立过连接。**不具名 WebSocket 类型**，避免绑定 tungstenite 具体形态。
+fn ws_session<F>(
+    url: &str,
+    cookie: Option<&str>,
+    stop: &Arc<AtomicBool>,
+    open_message: Option<&str>,
+    mut on_text: F,
+) -> bool
+where
+    F: FnMut(&str) -> bool,
+{
+    use tungstenite::Message;
+    // 握手请求：有会话 cookie 就注入 Cookie 头（无 cookie 时保持原样，
+    // 兼容 0.1.1 及更早的无认证 dsh）。
+    let connect_result = match cookie {
+        Some(c) => {
+            use tungstenite::client::IntoClientRequest;
+            use tungstenite::http::HeaderValue;
+            match url.into_client_request() {
+                Ok(mut request) => match HeaderValue::from_str(c) {
+                    Ok(value) => {
+                        request
+                            .headers_mut()
+                            .insert(tungstenite::http::header::COOKIE, value);
+                        tungstenite::connect(request)
+                    }
+                    Err(_) => tungstenite::connect(url),
+                },
+                Err(_) => tungstenite::connect(url),
+            }
+        }
+        None => tungstenite::connect(url),
+    };
+    let Ok((mut socket, _)) = connect_result else {
+        return false;
+    };
+    if let Some(message) = open_message {
+        if socket.send(Message::Text(message.to_string().into())).is_err() {
+            // 已连上但开流失败：交给上层按退避重连。
+            return true;
+        }
+    }
+    while !stop.load(Ordering::SeqCst) {
+        match socket.read() {
+            Ok(Message::Text(t)) => {
+                if !on_text(t.as_str()) {
+                    break;
+                }
+            }
+            // Ping/Pong 等控制帧由 tungstenite 在 read 内处理，这里忽略业务无关消息。
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    true
+}
+
+/// 指数退避睡眠（分片睡眠以及时响应停止请求）。
+fn backoff_sleep(stop: &Arc<AtomicBool>, backoff_ms: u64) {
+    let mut waited_ms: u64 = 0;
+    while waited_ms < backoff_ms && !stop.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(100));
+        waited_ms += 100;
+    }
+}
+
+/// 旧协议（DSH ≤ 0.1.1-rc.2）：一条 `/api/events.mux` 或 `/api/events.host` 下行流。
+/// 断线后指数退避重连。
+fn spawn_legacy_stream(
     app: AppHandle,
     base: String,
     cookie: Option<String>,
@@ -464,51 +686,16 @@ fn spawn_stream(
         } else {
             "/api/events.host"
         };
-        let url = format!("{}{}", ws_base(&base), path);
+        let url = api_ws_url(&base, path);
         let mut backoff_ms: u64 = 500;
         while !stop.load(Ordering::SeqCst) {
-            // 握手请求：有会话 cookie 就注入 Cookie 头（无 cookie 时保持原样，
-            // 兼容 0.1.1 及更早的无认证 dsh）。
-            let connect_result = match cookie.as_deref() {
-                Some(c) => {
-                    use tungstenite::client::IntoClientRequest;
-                    use tungstenite::http::HeaderValue;
-                    match url.as_str().into_client_request() {
-                        Ok(mut request) => match HeaderValue::from_str(c) {
-                            Ok(value) => {
-                                request
-                                    .headers_mut()
-                                    .insert(tungstenite::http::header::COOKIE, value);
-                                tungstenite::connect(request)
-                            }
-                            Err(_) => tungstenite::connect(url.as_str()),
-                        },
-                        Err(_) => tungstenite::connect(url.as_str()),
-                    }
-                }
-                None => tungstenite::connect(url.as_str()),
-            };
-            match connect_result {
-                Ok((mut socket, _)) => {
-                    backoff_ms = 500;
-                    while !stop.load(Ordering::SeqCst) {
-                        match socket.read() {
-                            Ok(tungstenite::Message::Text(t)) => {
-                                handle_stream_frame(&app, t.as_str())
-                            }
-                            Ok(_) => {}
-                            Err(_) => break,
-                        }
-                    }
-                }
-                Err(_) => {}
+            if ws_session(&url, cookie.as_deref(), &stop, None, |text| {
+                handle_legacy_stream_frame(&app, text);
+                true
+            }) {
+                backoff_ms = 500;
             }
-            // 指数退避（同时响应停止请求）。
-            let mut waited_ms: u64 = 0;
-            while waited_ms < backoff_ms && !stop.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(100));
-                waited_ms += 100;
-            }
+            backoff_sleep(&stop, backoff_ms);
             if backoff_ms < 15_000 {
                 backoff_ms = (backoff_ms * 2).min(15_000);
             }
@@ -516,10 +703,136 @@ fn spawn_stream(
     });
 }
 
-/// 主循环：每 2s 探测服务器状态、维护两条下行流、拉取并推送会话状态。
+/// 新协议（DSH > 0.1.1-rc.2）：单条 `/api/remote.mux`，在其上打开 `$events` 逻辑流。
+///
+/// 物理帧信封 `{type:'item'|'error'|'end', streamId, value?}`；业务帧在 `value` 里，
+/// 由 [`handle_remote_mux_frame`] 处理。审批/提问以 `waterfall` 帧到达，本机应答走
+/// `POST /api/$events/result`（见 [`respond_remote_event`]）。
+///
+/// DSH 上的 Host 会每 2s 发一次 WebSocket Ping 保活；tungstenite 在 `read()` 里自动
+/// 回 Pong，因此这里无需额外心跳逻辑。
+fn spawn_remote_mux_stream(
+    app: AppHandle,
+    base: String,
+    cookie: Option<String>,
+    stop: Arc<AtomicBool>,
+    feedback: Arc<RemoteMuxFeedback>,
+) {
+    std::thread::spawn(move || {
+        let url = api_ws_url(&base, "/api/remote.mux");
+        let mut backoff_ms: u64 = 500;
+        while !stop.load(Ordering::SeqCst) {
+            // clientId 由 ready 帧下发，且只在这条物理连接内有效 → 每轮重新 open。
+            let mut client_id: Option<String> = None;
+            let mut ready_this_connection = false;
+            ws_session(&url, cookie.as_deref(), &stop, Some(REMOTE_MUX_OPEN), |text| {
+                let Ok(v) = serde_json::from_str::<Value>(text) else {
+                    return true;
+                };
+                match v.get("type").and_then(|x| x.as_str()) {
+                    Some("item") => {
+                        // 只处理本机开的逻辑流（同一 mux 上可能有别的流）。
+                        if v.get("streamId").and_then(|x| x.as_str()) != Some(REMOTE_MUX_STREAM_ID) {
+                            return true;
+                        }
+                        let Some(value) = v.get("value") else {
+                            return true;
+                        };
+                        if value.get("type").and_then(|x| x.as_str()) == Some("ready") {
+                            ready_this_connection = true;
+                            feedback.ready.store(true, Ordering::SeqCst);
+                            client_id = value
+                                .get("clientId")
+                                .and_then(|x| x.as_str())
+                                .map(String::from);
+                            pet_log("pet stream: remote.mux $events ready");
+                            return true;
+                        }
+                        let cid = client_id.as_deref().unwrap_or("");
+                        handle_remote_mux_frame(&app, cid, value);
+                        true
+                    }
+                    // 逻辑流被 Host 结束或报错：断流重连（由外层退避）。
+                    Some("end") | Some("error") => false,
+                    // 其他物理消息与本机无关。
+                    _ => true,
+                }
+            });
+            if ready_this_connection {
+                backoff_ms = 500;
+            } else {
+                // 连上了却始终没有 ready，或压根连不上——都计入失败次数，
+                // 供「版本不可解析」时兜底切回旧协议。
+                feedback.failures.fetch_add(1, Ordering::SeqCst);
+            }
+            backoff_sleep(&stop, backoff_ms);
+            if backoff_ms < 15_000 {
+                backoff_ms = (backoff_ms * 2).min(15_000);
+            }
+        }
+    });
+}
+
+/// 停掉一批下行流线程（置停止位；线程自行退出）。
+fn stop_streams(stops: &mut Vec<Arc<AtomicBool>>) {
+    for s in stops.drain(..) {
+        s.store(true, Ordering::SeqCst);
+    }
+}
+
+/// 按选定协议启动下行流，返回停止开关与（新协议时的）健康反馈。
+fn start_event_streams(
+    app: &AppHandle,
+    base: &str,
+    cookie: Option<String>,
+    protocol: DshEventProtocol,
+) -> (Vec<Arc<AtomicBool>>, Option<Arc<RemoteMuxFeedback>>) {
+    let mut stops: Vec<Arc<AtomicBool>> = Vec::new();
+    match protocol {
+        DshEventProtocol::RemoteMux => {
+            let stop = Arc::new(AtomicBool::new(false));
+            let feedback = Arc::new(RemoteMuxFeedback::default());
+            spawn_remote_mux_stream(
+                app.clone(),
+                base.to_string(),
+                cookie,
+                Arc::clone(&stop),
+                Arc::clone(&feedback),
+            );
+            stops.push(stop);
+            (stops, Some(feedback))
+        }
+        DshEventProtocol::LegacyEvents => {
+            for mux in [true, false] {
+                let stop = Arc::new(AtomicBool::new(false));
+                spawn_legacy_stream(
+                    app.clone(),
+                    base.to_string(),
+                    cookie.clone(),
+                    Arc::clone(&stop),
+                    mux,
+                );
+                stops.push(stop);
+            }
+            (stops, None)
+        }
+    }
+}
+
+/// 主循环：每 2s 探测服务器状态、维护下行事件流、拉取并推送会话状态。
+///
+/// 事件流用哪套协议由已安装的 DSH 版本决定（见 [`state::dsh_event_protocol`]）：
+/// 新协议一条 `/api/remote.mux`，旧协议两条 `events.mux` / `events.host`。
+/// 版本**不可解析**时先用新协议；连续拿不到 `ready` 再兜底切回旧协议。
 fn orchestrator(app: AppHandle) {
-    let mut mux_stop: Option<Arc<AtomicBool>> = None;
-    let mut host_stop: Option<Arc<AtomicBool>> = None;
+    // 当前所有的下行流停止开关（1 条或 2 条，取决于协议）。
+    let mut stream_stops: Vec<Arc<AtomicBool>> = Vec::new();
+    // 新协议流的健康反馈（仅新协议阶段为 Some）。
+    let mut feedback: Option<Arc<RemoteMuxFeedback>> = None;
+    // 兜底切换后的协议覆盖（None 表示按版本判定）。
+    let mut protocol_override: Option<DshEventProtocol> = None;
+    // 本次连接使用的 DSH 版本（base 变化时重读）。
+    let mut dsh_version: Option<String> = None;
     let mut last_url: Option<String> = None;
     let mut last_phase: Option<String> = None;
     let mut last_style_text: Option<String> = None;
@@ -533,6 +846,7 @@ fn orchestrator(app: AppHandle) {
         }
         let base = current_base(&st);
         let cookie = st.auth_cookie.lock().unwrap().clone();
+        let node_dir = st.settings.lock().unwrap().node_dir.clone();
         drop(st);
 
         // 桌宠样式契约热更新：文件内容变化 → 广播并应用位置。
@@ -546,33 +860,52 @@ fn orchestrator(app: AppHandle) {
 
         match base {
             Some(u) => {
+                // 服务器 (重)启动：全部重来——停旧流、重读版本、清兜底状态。
                 if last_url.as_deref() != Some(u.as_str()) {
-                    if let Some(s) = mux_stop.take() {
-                        s.store(true, Ordering::SeqCst);
-                    }
-                    if let Some(s) = host_stop.take() {
-                        s.store(true, Ordering::SeqCst);
-                    }
-                    let mux_s = Arc::new(AtomicBool::new(false));
-                    let host_s = Arc::new(AtomicBool::new(false));
-                    spawn_stream(
-                        app.clone(),
-                        u.clone(),
-                        cookie.clone(),
-                        Arc::clone(&mux_s),
-                        true,
-                    );
-                    spawn_stream(
-                        app.clone(),
-                        u.clone(),
-                        cookie.clone(),
-                        Arc::clone(&host_s),
-                        false,
-                    );
-                    mux_stop = Some(mux_s);
-                    host_stop = Some(host_s);
+                    stop_streams(&mut stream_stops);
+                    feedback = None;
+                    protocol_override = None;
+                    dsh_version = state::detect_env(node_dir.as_deref()).dsh_version;
                     last_url = Some(u.clone());
                 }
+
+                // 版本不可解析时的兜底：新协议流已启动但连续拿不到 ready
+                // → 判定为旧版 DSH（`/api/remote.mux` 在那时不存在），切回旧协议。
+                if protocol_override.is_none() {
+                    let version_known = dsh_version
+                        .as_deref()
+                        .is_some_and(|v| state::parse_dsh_version(v).is_some());
+                    if !version_known {
+                        if let Some(fb) = feedback.as_ref() {
+                            if !fb.ready.load(Ordering::SeqCst)
+                                && fb.failures.load(Ordering::SeqCst) >= 2
+                            {
+                                pet_log(
+                                    "pet protocol fallback: remote.mux 未就绪 → 切回 legacy-events",
+                                );
+                                protocol_override = Some(DshEventProtocol::LegacyEvents);
+                                stop_streams(&mut stream_stops);
+                                feedback = None;
+                            }
+                        }
+                    }
+                }
+
+                // 尚无存活的下行流：按选定协议启动。
+                if stream_stops.is_empty() {
+                    let version = dsh_version.clone().unwrap_or_default();
+                    let protocol = protocol_override
+                        .unwrap_or_else(|| state::dsh_event_protocol(&version));
+                    pet_log(&format!(
+                        "pet stream start: protocol={} dsh_version={}",
+                        protocol.as_str(),
+                        if version.is_empty() { "<unknown>" } else { &version }
+                    ));
+                    let (stops, fb) = start_event_streams(&app, &u, cookie.clone(), protocol);
+                    stream_stops = stops;
+                    feedback = fb;
+                }
+
                 match poll_state(&u, cookie.as_deref()) {
                     Ok(state) => {
                         // 完成检测：上一轮在跑的主会话全部结束（结束 / 被阻塞 /
@@ -639,12 +972,10 @@ fn orchestrator(app: AppHandle) {
                 }
             }
             None => {
-                if let Some(s) = mux_stop.take() {
-                    s.store(true, Ordering::SeqCst);
-                }
-                if let Some(s) = host_stop.take() {
-                    s.store(true, Ordering::SeqCst);
-                }
+                stop_streams(&mut stream_stops);
+                feedback = None;
+                protocol_override = None;
+                dsh_version = None;
                 last_url = None;
                 // 中断检测：服务器不可达，且中断前仍有主会话在跑。
                 if let Some(notice) = detect_interruption(last_phase.as_deref(), !prev_running.is_empty()) {
@@ -673,12 +1004,7 @@ fn orchestrator(app: AppHandle) {
         }
     }
 
-    if let Some(s) = mux_stop {
-        s.store(true, Ordering::SeqCst);
-    }
-    if let Some(s) = host_stop {
-        s.store(true, Ordering::SeqCst);
-    }
+    stop_streams(&mut stream_stops);
 }
 
 /// 启动桌宠读取器（应用生命周期内调用一次）。
@@ -760,17 +1086,80 @@ pub fn pet_open_session(app: AppHandle, session_id: Option<String>) {
     let _ = app.emit_to("main", "pet-open-session", session_id);
 }
 
+/// 应答一条**新协议**的 `$events` waterfall（`approval/request`）。
+///
+/// 走 unary RPC `POST /api/$events/result`，payload 形如
+/// `{args:{clientId, eventId, outcome:{kind:"result", value:<业务结果>}}}`。
+/// 审批结果的词汇由 DSH 定义：`allowed-once` / `rejected` / `cancelled` / `unavailable`；
+/// 桌宠只提供「允许一次 / 拒绝」两个按钮。
+///
+/// 注意应答纪律：第一个回包的 client 完成 Host 调用，其余 client 会收到 `cancel`。
+/// 因此**只有在用户点了桌宠上的按钮时**才调用本函数；忽略提醒时不要回 `next`，
+/// 否则会顶替内嵌 DSH 页面的应答权。
+fn respond_remote_event(
+    base: &str,
+    cookie: Option<&str>,
+    client_id: &str,
+    event_id: &str,
+    outcome: &str,
+) -> Result<bool, String> {
+    let decision = if outcome == "rejected" {
+        "rejected"
+    } else {
+        "allowed-once"
+    };
+    let payload = json!({
+        "args": {
+            "clientId": client_id,
+            "eventId": event_id,
+            "outcome": { "kind": "result", "value": decision },
+        }
+    });
+    let url = format!("{base}/api/$events/result");
+    let v = rpc_call(base, cookie, "$events/result", &url, payload)?;
+    Ok(v.get("result")
+        .and_then(|r| r.get("ok"))
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false))
+}
+
+/// 应答一次桌宠提醒（允许一次 / 拒绝），同时兼容新旧两套协议凭据：
+/// - 新协议（DSH > 0.1.1-rc.2）：`client_id` + `event_id` → `POST /api/$events/result`
+/// - 旧协议（DSH ≤ 0.1.1-rc.2）：`rpc_id` + `approval_id` → `POST /api/respond`
+///
+/// `client_id` / `event_id` 由新协议的告警经前端原样回传；`session_id` 仅旧协议需要。
 #[tauri::command]
 pub fn pet_respond(
     st: State<'_, AppState>,
-    rpc_id: String,
     session_id: String,
-    approval_id: String,
     outcome: String,
+    client_id: Option<String>,
+    event_id: Option<String>,
+    rpc_id: Option<String>,
+    approval_id: Option<String>,
 ) -> Result<bool, String> {
     let base = current_base(&st).ok_or("服务器未运行")?;
     let cookie = st.auth_cookie.lock().unwrap().clone();
-    respond_approval(&base, cookie.as_deref(), &rpc_id, &session_id, &approval_id, &outcome)
+    // 新协议优先：clientId + eventId 齐全时走 $events/result。
+    if let (Some(client_id), Some(event_id)) = (client_id.as_deref(), event_id.as_deref()) {
+        if !client_id.is_empty() && !event_id.is_empty() {
+            return respond_remote_event(&base, cookie.as_deref(), client_id, event_id, &outcome);
+        }
+    }
+    // 旧协议：rpcId + approvalId 走 /api/respond。
+    let rpc_id = rpc_id.as_deref().unwrap_or("");
+    let approval_id = approval_id.as_deref().unwrap_or("");
+    if rpc_id.is_empty() || approval_id.is_empty() {
+        return Err("pet_respond: 缺少应答凭据（需要 clientId+eventId 或 rpcId+approvalId）".to_string());
+    }
+    respond_approval(
+        &base,
+        cookie.as_deref(),
+        rpc_id,
+        &session_id,
+        approval_id,
+        &outcome,
+    )
 }
 
 #[tauri::command]
@@ -874,5 +1263,56 @@ mod tests {
         assert_eq!(detect_interruption(Some("error"), false), None);
         assert_eq!(detect_interruption(Some("stopped"), true), None);
         assert_eq!(detect_interruption(None, true), None);
+    }
+
+    /// `base` 永远不带尾斜杠（`state::clean_url` 保证），因此拼接必须自己补分隔符。
+    /// 回归：`format!("{}api/remote.mux", ws_base(base))` 会得到
+    /// `ws://127.0.0.1:3080api/remote.mux`，静默连不上任何端口。
+    #[test]
+    fn api_ws_url_keeps_the_path_separator() {
+        assert_eq!(
+            api_ws_url("http://127.0.0.1:3080", "/api/remote.mux"),
+            "ws://127.0.0.1:3080/api/remote.mux"
+        );
+        // 带尾斜杠 / 路径不带前导斜杠的写法都要归一化。
+        assert_eq!(
+            api_ws_url("http://127.0.0.1:3080/", "/api/remote.mux"),
+            "ws://127.0.0.1:3080/api/remote.mux"
+        );
+        assert_eq!(
+            api_ws_url("http://127.0.0.1:3080", "api/remote.mux"),
+            "ws://127.0.0.1:3080/api/remote.mux"
+        );
+        assert_eq!(
+            api_ws_url("https://harness.example", "/api/events.mux"),
+            "wss://harness.example/api/events.mux"
+        );
+    }
+
+    /// 拼出来的地址必须真的能被 WebSocket 客户端解析成「主机 + 端口 + 路径」，
+    /// 而不只是字符串长得对。
+    #[test]
+    fn api_ws_url_parses_as_a_client_request() {
+        use tungstenite::client::IntoClientRequest;
+
+        let url = api_ws_url("http://127.0.0.1:3080", "/api/remote.mux");
+        let request = url
+            .as_str()
+            .into_client_request()
+            .expect("remote.mux 地址必须能被解析成握手请求");
+        assert_eq!(request.uri().host(), Some("127.0.0.1"));
+        assert_eq!(request.uri().port_u16(), Some(3080));
+        assert_eq!(request.uri().path(), "/api/remote.mux");
+
+        // 旧的直接拼接写法（漏掉分隔符）产出的地址绝不可能指向本机 3080 的
+        // `/api/remote.mux`：要么根本解析不了，要么端口/路径已经变形。
+        let broken = format!("{}api/remote.mux", ws_base("http://127.0.0.1:3080"));
+        assert_ne!(broken, url);
+        if let Ok(r) = broken.as_str().into_client_request() {
+            assert_ne!(
+                (r.uri().port_u16(), r.uri().path().to_string()),
+                (Some(3080), "/api/remote.mux".to_string())
+            );
+        }
     }
 }

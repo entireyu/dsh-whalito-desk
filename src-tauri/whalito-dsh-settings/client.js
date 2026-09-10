@@ -461,10 +461,23 @@
         { key: 'npmmirror', label: '中国大陆节点', url: 'https://registry.npmmirror.com' },
       ];
       // DSH 版本偏好预设：对应 npm 发布标签，检查更新与更新安装都按所选标签查询。
+      // DSH 发布通道：与 Rust state::normalize_dsh_channel 保持一致（三通道）。
+      // 注意 latest 是「最新发布」而非「稳定版」——DSH 会用 latest 发布预发布号
+      // （npm 实测 latest 与 next 可同时指向 0.1.5-rc.1）。
       var CHANNEL_PRESETS = [
-        { key: 'latest', label: '稳定版（latest）' },
-        { key: 'next', label: '预发布版（next）' },
+        { key: 'latest', label: '最新发布（latest）' },
+        { key: 'next', label: '预发布（next）' },
+        { key: 'alpha', label: '内测（alpha）' },
       ];
+      function normalizeChannel(v) {
+        return v === 'next' || v === 'alpha' ? v : 'latest';
+      }
+      function channelLabel(v) {
+        var c = normalizeChannel(v);
+        if (c === 'next') return '预发布版';
+        if (c === 'alpha') return '内测版';
+        return '最新发布版';
+      }
       var presetStyle = {
         background: 'transparent',
         border: '1px solid rgba(127,127,127,.45)',
@@ -749,6 +762,37 @@
           var v = versions[0];
           var vd = v && v.dsh ? v.dsh : null;
           var vw = v && v.whalito ? v.whalito : null;
+          var compat = vd && vd.compat ? vd.compat : null;
+          // 兼容性提示：避免用户升级到鲸仔未验证的 DSH 版本后，桌宠提醒静默失效
+          // 却无从判断（DSH 删除 /api/events.mux 等契约时不会报错）。
+          // 未安装 DSH（current 为空）时不提示：那是安装引导负责的状态，
+          // 'unknown' 只表示「装了但版本号认不出来」。
+          var compatNotice = null;
+          if (compat && compat.status && compat.status !== 'ok' && vd.current) {
+            var text = null;
+            if (compat.status === 'below-min') {
+              text = '当前 DSH ' + (vd.current || '未知') + ' 低于鲸仔最低支持版本 ' + compat.min + '，部分功能可能不可用。';
+            } else if (compat.status === 'unverified-newer') {
+              text = '当前 DSH ' + (vd.current || '未知') + ' 高于鲸仔已验证上限 ' + compat.verifiedMax + '，桌宠提醒等能力未经测试，可能不可用。';
+            } else if (compat.status === 'unknown') {
+              text = '无法识别已安装的 DSH 版本（' + (vd.current || '未知') + '），桌宠提醒等能力可能不可用。';
+            }
+            if (text) {
+              compatNotice = h('div', {
+                key: 'dsh-compat',
+                style: {
+                  display: 'flex', alignItems: 'flex-start', gap: '6px',
+                  padding: '8px 10px', borderRadius: '6px',
+                  background: compat.status === 'below-min' ? 'rgba(220,80,80,.14)' : 'rgba(220,170,60,.16)',
+                  border: '1px solid ' + (compat.status === 'below-min' ? 'rgba(220,80,80,.45)' : 'rgba(220,170,60,.45)'),
+                  fontSize: '12px', lineHeight: '1.55',
+                },
+              }, [
+                h('span', { key: 'mark' }, '⚠'),
+                h('span', { key: 'text' }, text),
+              ]);
+            }
+          }
           return h('div', {
             key: 'versions',
             // 已在「版本信息」tab 内：不需要小标题与顶部分割线。
@@ -758,7 +802,7 @@
               ? h('div', { key: 'row-dsh-channel', style: styles.statusRow }, [
                   h('span', { key: 'dsh-channel-label', style: styles.hint }, 'DSH 版本偏好：'),
                   CHANNEL_PRESETS.map(function (c) {
-                    var active = (d.dshChannel === 'next' ? 'next' : 'latest') === c.key;
+                    var active = normalizeChannel(d.dshChannel) === c.key;
                     return h('button', {
                       key: 'dsh-channel-' + c.key,
                       type: 'button',
@@ -773,8 +817,9 @@
               h('span', { key: 'dsh-label', style: { fontWeight: 600 } }, 'DSH：'),
               h('span', { key: 'dsh-current' }, vd && vd.current ? vd.current : '未安装'),
               checkButton('dsh'),
-              resultText(vd, false, false, d.dshChannel === 'next' ? '预发布版' : '稳定版'),
+              resultText(vd, false, false, channelLabel(d.dshChannel)),
             ]),
+            compatNotice,
             h('div', { key: 'row-whalito', style: styles.statusRow }, [
               h('span', { key: 'whalito-label', style: { fontWeight: 600 } }, '鲸仔：'),
               h('span', { key: 'whalito-current' },

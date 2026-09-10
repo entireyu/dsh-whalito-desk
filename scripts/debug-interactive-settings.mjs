@@ -33,6 +33,12 @@ const fakeWindow = {
   removeEventListener() {},
   setInterval: () => 0,
   clearInterval: () => {},
+  // bundle 在 factory 执行期还会注册 window/document 事件监听（含鲸仔内嵌分支），
+  // 桩环境必须提供，否则 factory 直接抛错。
+  setTimeout: () => 0,
+  clearTimeout: () => {},
+  navigator: {},
+  document: { addEventListener() {}, removeEventListener() {}, activeElement: null },
   // WebView2 里 window.confirm 是函数但静默返回 false（默认脚本对话框只支持
   // alert）——「立即更新」不得依赖它，点击必须直接发送 apply-update。
   confirm: () => false,
@@ -67,9 +73,8 @@ act(() => {
 const text = () => JSON.stringify(renderer.toJSON());
 
 assert.ok(text().includes("正在连接鲸仔"), "未握手应显示连接中");
-assert.ok(text().includes("鲸仔（Whalito）桌面端设置"), "应显示副标题");
-assert.ok(text().includes("img") && text().includes("data:image/png;base64"), "应渲染应用 logo（data URI PNG）");
-console.log("ok: 未握手状态（含应用 logo 与副标题）");
+assert.ok(text().includes("鲸仔Whalito桌面端设置"), "应显示副标题");
+console.log("ok: 未握手状态（含副标题）");
 
 // 握手：父窗口推送 settings + status
 const hello = {
@@ -97,6 +102,9 @@ act(() => {
   listeners.forEach((fn) => fn({ data: hello, source: fakeParent }));
 });
 const t2 = text();
+// logo 已从顶部移到页脚（见 client.js 的 footerBlock），未握手时的简版树不含页脚，
+// 因此 logo 断言放在握手之后。
+assert.ok(t2.includes("img") && t2.includes("data:image/png;base64"), "应渲染应用 logo（data URI PNG，页脚）");
 assert.ok(t2.includes("端口"), "应渲染端口字段");
 assert.ok(t2.includes("npm 镜像源"), "应渲染镜像字段");
 assert.ok(t2.includes("运行中"), "应显示服务器状态");

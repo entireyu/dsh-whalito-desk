@@ -4,6 +4,33 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.5.3] - 2026-09-10
+
+### 新增
+- **DSH 版本兼容门槛**：环境检测新增 `dshCompat`（`ok` / `below-min` / `unverified-newer` / `unknown`），随版本快照下发；管理后台面板、安装引导报告与内嵌「鲸仔设置 → 版本信息」在 DSH 版本越界时给出明确提示，避免桌宠提醒静默失效却无从判断。
+- **内嵌设置分区展示事件流协议**：版本信息 tab 显示当前桌宠使用的事件流协议（新版 `remote-mux` / 旧版 `legacy-events`）。
+- DSH 更新通道新增 **alpha（内测）** 选项，三通道与 npm 上的 `latest` / `next` / `alpha` 对齐。
+
+### 变更
+- **桌宠事件下行改为双协议自适应**：
+  - `DSH > 0.1.1-rc.2`（含 0.1.5-rc.1）：单条 WebSocket `/api/remote.mux`，在其上打开 `$events` 逻辑流；审批与提问以 `waterfall` 帧下发，应答改走 `POST /api/$events/result`。
+  - `DSH ≤ 0.1.1-rc.2`：保留原 `/api/events.mux` + `/api/events.host` 与 `POST /api/respond`。
+  - DSH 版本不可解析时先用新协议，连续两次拿不到 `ready` 帧再兜底切回旧协议。
+- 「任务失败」即时通知的触发源由旧协议的 `session/event`（`turn/end` 且 `reason=error`）改为新协议的 `api-session/error`；其他客户端抢先应答的撤回改由 `cancel` 帧驱动。
+- 通道文案修正：`latest` 由「稳定版」改为「最新发布」——DSH 会用 `latest` 发布预发布号（npm 实测 `latest` 与 `next` 同时指向 `0.1.5-rc.1`）。
+- 桌宠告警的应答凭据由 `rpcId` + `approvalId` 扩展为可携带 `clientId` + `eventId`（新协议），`pet_respond` 命令按凭据自动选择协议。
+- **内置 WebUI+ 插件的「对话锚点」改为默认关闭**（`showChatMap` 默认 `false`）：锚点条是选择性视觉增强，不该默认占用对话区左缘；设置页里仍可随时开启。已保存过设置的用户保留其磁盘上的值，不会被强制改写。
+- 内置 WebUI+ 插件版本 `0.1.2` → `0.1.3`。该包对外发布（`private: false`），托管同步按**版本感知**跳过「磁盘版本 ≥ 内置版本」，因此**改内容必须同时升版本**，否则改动永远推不到用户机器上。npm 上目前仍为 `0.1.2`，上游仓库发 `0.1.3` 后两边即一致。
+
+### 修复
+- **桌宠在 DSH ≥ 0.1.2 上的提醒链路整体失效**：`/api/events.mux`、`/api/events.host` 与 `/api/respond` 自 DSH `0.1.2-alpha.1` 起已被移除，旧实现静默连不上，导致审批提醒、提问提醒、任务失败通知与桌宠直接批准全部不可用。
+- **新协议 WebSocket 地址漏掉路径分隔符**：`ws_base(base)` 的结果没有尾斜杠（`state::clean_url` 会去掉），直接拼 `api/remote.mux` 得到 `ws://127.0.0.1:3080api/remote.mux`，握手请求根本构造不出来，新协议一条都连不上。改为统一的 `api_ws_url()` 拼接并补回归测试。
+- **新协议下桌宠批准/拒绝后气泡不消失**：Host 只把 `cancel` 帧发给其余客户端（应答方已被移出该事件的下发集合），桌宠收不到自己那次应答的撤回，改为应答成功后自行撤下气泡。
+- 未安装 DSH 时不再显示「无法识别版本」兼容告警；该状态由安装引导负责，`unknown` 只表示「装了但版本号认不出来」。
+
+### 文档
+- README 更新事件下行契约（含新旧协议的分界版本），并补充两条排查陷阱：DSH 版本号是预发布号（`parse_semver` 会丢预发布段）；`deepseek-harness/packages/*/lib/` 是被 gitignore 的陈旧构建产物，不可作为规格依据。
+
 ## [0.5.2] - 2026-09-04
 
 ### 新增
