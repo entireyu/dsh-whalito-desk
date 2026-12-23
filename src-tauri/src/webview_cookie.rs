@@ -22,7 +22,9 @@
 //! macOS（WKWebView）的等价注入尚未实现：跨站 iframe 会命中同样的
 //! SameSite 限制，属待办项（见 `inject` 的 cfg 门控）。
 
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
+#[cfg(windows)]
+use tauri::Manager;
 
 /// cookie 应注入的窗口（主窗口持有内嵌 DSH 的 iframe）。
 #[cfg(windows)]

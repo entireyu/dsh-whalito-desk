@@ -1008,17 +1008,23 @@ mod tests {
                 std::env::temp_dir().join(format!("whalito-symlink-test-{}", std::process::id()));
             let _ = fs::remove_dir_all(&base);
             let profile = base.join("profiles").join("web");
-            let pkg_dir = profile.join("node_modules").join(PKGS[1].name);
+            // PKGS 目前仅 whalito-settings 一项，用它建指向 pnpm store 的符号链接目录。
+            let pkg_dir = profile.join("node_modules").join(PKGS[0].name);
             fs::create_dir_all(pkg_dir.parent().unwrap()).unwrap();
             let target = base.join("store").join("real-pkg");
             fs::create_dir_all(&target).unwrap();
             fs::write(target.join("package.json"), r#"{"name":"x","version":"9.9.9"}"#).unwrap();
             std::os::unix::fs::symlink(&target, &pkg_dir).unwrap();
-            // 第一次：PKGS[0]（whalito-settings，非符号链接）尚未安装会正常写入
-            //（changed=true）；PKGS[1]（webui-plus 的符号链接目录）必须跳过。
-            assert!(sync_package_files(&profile).unwrap());
-            // 第二次：内容已一致 → 无写入（符号链接包依旧跳过），返回 changed=false。
+            // 唯一的托管包目录是符号链接 → 直接跳过不写，返回 changed=false（首次与再次均如此）。
             assert!(!sync_package_files(&profile).unwrap());
+            assert!(!sync_package_files(&profile).unwrap());
+            assert!(
+                fs::symlink_metadata(&pkg_dir)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "符号链接本身不得被替换为实体目录"
+            );
             assert_eq!(
                 fs::read_to_string(target.join("package.json")).unwrap(),
                 r#"{"name":"x","version":"9.9.9"}"#,
