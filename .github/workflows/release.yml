@@ -13,7 +13,9 @@ permissions:
 
 jobs:
   build-macos:
-    runs-on: macos-latest
+    # 不用 macos-latest：2026-12 起它指向 macos-26-arm64，公共 arm64 池容量短缺，
+    # job 长时间无 runner 后超时被取消。固定使用标准 GA 的 macos-15（Apple Silicon）。
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
@@ -48,7 +50,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: whalito-macos-universal-dmg
-          path: src-tauri/target/**/bundle/dmg/*.dmg
+          path: |
+            src-tauri/target/**/bundle/dmg/*.dmg
+            src-tauri/target/**/bundle/macos/*.app.tar.gz
           if-no-files-found: error
 
       # tag 运行：构建并发布到 GitHub Release
