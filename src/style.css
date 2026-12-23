@@ -205,26 +205,6 @@ body {
   padding: 12px 14px;
 }
 
-/* 管理后台：插件市场状态行（dsh-market 预装状态 + 检查/重装） */
-.market-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-top: 8px;
-  padding: 8px 14px;
-  background: var(--panel);
-  border: 1px dashed var(--border);
-  border-radius: 12px;
-}
-.market-row .hint {
-  margin: 0;
-  flex: 1 1 auto;
-}
-.market-row b {
-  color: var(--text);
-}
-
 /* 运行日志条数 */
 .logs-count {
   color: var(--muted);
@@ -957,6 +937,34 @@ button.link {
   max-width: 540px;
 }
 
+/* 官方桌面端建议：关于卡片常驻提示条、更新弹窗内联链接与新弹窗正文 */
+.official-desktop-banner {
+  margin: 12px 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(79, 140, 255, 0.1);
+  border: 1px solid rgba(79, 140, 255, 0.28);
+}
+.official-desktop-text {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text);
+}
+.official-desktop-links {
+  margin-top: 8px;
+}
+.official-desktop-inline-tip {
+  margin: 10px 0 0;
+  font-size: 12px;
+}
+.official-modal-desc {
+  margin: 0 0 10px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--text);
+}
+
 .notice-badge {
   font-size: 12px;
   color: #4f8cff;
@@ -1041,7 +1049,7 @@ button.link {
 
 /* —— 管理后台布局：整页两列 3:2 —— 用 flex + 显式宽度（确定性，不会相互叠加）
    左列(3)：三状态卡（一行三张）在上 → 操作按钮在下 → 运行日志；
-   右列(2)：单列=插件管理 / 插件市场 / 关于。 */
+   右列(2)：单列=插件管理 / 关于。 */
 .panel-grid {
   display: flex;
   flex-wrap: nowrap;

@@ -195,10 +195,7 @@ const MAX_AUTO_RESTART = 3;
 /** 连续自动重启失败（面板错误横幅可给出「更新鲸仔 / 插件管理」动作）。 */
 const autoRestartFailed = ref(false);
 
-// 插件市场（dsh-market）状态：bundles 判定 + installedOnce 标记。
-const marketInstalled = ref(false);
-const marketOnce = ref(false);
-// 内置插件列表（hello 快照带给「鲸仔设置」分区的内置插件 tab）。
+// 内置/可管理插件列表（hello 快照带给「鲸仔设置」分区的内置插件 tab）。
 const plugins = ref<WhalitoPluginEntry[]>([]);
 // dsh 命令注册到 PATH 的状态（用户级 / 系统级；设置分区「其他设置」展示）。
 const dshPaths = ref<DshPathsSnapshot>({ user: null, system: null });
@@ -219,26 +216,6 @@ async function loadDshPaths() {
     }),
   ]);
   dshPaths.value = { user, system };
-}
-
-async function loadMarketStatus() {
-  try {
-    const s = await invoke<{ installed: boolean; installed_once: boolean }>("market_status");
-    marketInstalled.value = s.installed;
-    marketOnce.value = s.installed_once;
-  } catch {
-    /* 忽略瞬时错误 */
-  }
-}
-
-/** 面板「插件市场」：检查/安装（force=false）或显式重新安装（force=true）。 */
-async function syncMarket(force = false) {
-  await wrap(`正在${force ? "重新安装" : "检查"}插件市场…`, async () => {
-    const msg = await invoke<string>("sync_market_plugin", { force });
-    notice.value = msg;
-    await loadMarketStatus();
-    return msg;
-  });
 }
 
 // ============ 插件管理（应急保启动：禁用会打断 DSH 启动的插件） ============
@@ -594,14 +571,72 @@ function openNoticeUrl() {
 }
 
 // ============ 鲸仔更新（管理后台「关于」/ 启动失败修复入口） ============
-/** 检查鲸仔是否有可用更新（silent=true 时失败不打扰，仅更新状态）。 */
+// ============ 官方桌面端建议提示 ============
+// DSH 官方已提供桌面客户端且同步更新，鲸仔作为第三方封装适配/发布存在滞后。
+// 只链接官方介绍页（https://www.deepseek.com/harness/），不写死安装包直链，避免官方改链接失效。
+// 触发点：① 更新/安装到当前版本后首次进入（用户关闭弹窗才记录版本标记，避免启动刷新误吞）；
+// ② 手动「检查鲸仔更新」（管理后台关于卡片与内嵌设置分区均覆盖）；另在「关于」区
+// 与后台更新弹窗内放常驻入口，方便随时前往官方介绍页。
+const OFFICIAL_DESKTOP_TIP_SHOWN_KEY = "whalito.officialDesktopTipShownFor";
+const OFFICIAL_DESKTOP_PAGE_URL = "https://www.deepseek.com/harness/";
+const officialDesktopTipVisible = ref(false);
+const officialDesktopTipTitle = ref("建议使用 DeepSeek Harness 官方桌面端");
+const officialDesktopTipNote = ref("");
+/** 首启/更新成功提示关闭时需要写入 localStorage 的版本号（空串表示无需记录）。 */
+const tipVersionToMarkOnClose = ref("");
+
+function showOfficialDesktopTip(title: string, note = "") {
+  officialDesktopTipTitle.value = title;
+  officialDesktopTipNote.value = note;
+  officialDesktopTipVisible.value = true;
+}
+
+function dismissOfficialDesktopTip() {
+  officialDesktopTipVisible.value = false;
+  const ver = tipVersionToMarkOnClose.value;
+  if (ver) {
+    tipVersionToMarkOnClose.value = "";
+    try {
+      localStorage.setItem(OFFICIAL_DESKTOP_TIP_SHOWN_KEY, `${ver}|intro`);
+    } catch {
+      /* localStorage 不可用时忽略 */
+    }
+  }
+}
+
+function openOfficialPage() {
+  void invoke("open_url", { url: OFFICIAL_DESKTOP_PAGE_URL }).catch(() => {});
+}
+
+function closeTipToOfficialPage() {
+  dismissOfficialDesktopTip();
+  openOfficialPage();
+}
+
+/** 检查鲸仔是否有可用更新（silent=true 时静默仅更新状态，用于自动轮询；手动检查完成后弹出提示）。 */
 async function checkWhalitoUpdateUi(silent = false) {
   try {
     const r = await invoke<WhalitoVersionInfo | null>("whalito_check_update");
-    if (r) whalitoVer.value = r;
+    if (r) {
+      whalitoVer.value = r;
+      if (!silent) {
+        showOfficialDesktopTip(
+          r.updateAvailable
+            ? `发现鲸仔新版本 v${r.latest} · 也可考虑官方桌面端`
+            : "检查更新完成 · 当前已是最新版本",
+          r.updateAvailable
+            ? `当前版本 v${r.current}，新版本 v${r.latest} 可在「关于」卡片更新鲸仔。`
+            : `当前版本 v${r.current}，已是最新。`,
+        );
+      }
+    } else if (!silent) {
+      showOfficialDesktopTip("检查更新完成", "暂未获取到有效的版本信息。");
+    }
   } catch (e) {
     if (!silent) {
-      error.value = `检查鲸仔更新失败：${typeof e === "string" ? e : String(e)}`;
+      const msg = typeof e === "string" ? e : String(e);
+      error.value = `检查鲸仔更新失败：${msg}`;
+      showOfficialDesktopTip("本次检查更新未完成", `联网检查未成功：${msg}`);
     }
   }
 }
@@ -1114,34 +1149,6 @@ async function processWhalitoMessage(msg: WhalitoMessage, eventOrigin: string) {
       }
       return;
     }
-    if (action === "install-market") {
-      // dshmarket 被卸载后从「内置插件」tab 恢复安装：force=true 是用户显式
-      // 意图（清除 installedOnce），否则已卸载过的用户会被「不自动装回」拒绝。
-      const r = await invoke<string>("sync_market_plugin", { force: true }).catch((e) => {
-        postWhalitoError(typeof e === "string" ? e : String(e));
-        return null;
-      });
-      if (r) {
-        postToDsh(embedFrame.value, {
-          channel: "whalito",
-          type: "notice",
-          message: r,
-        });
-      }
-      // 场景「禁用 dshmarket → 卸载 → 再安装」：patch 里残留 disabled 覆盖行，
-      // 不清理的话重启后市场仍处于禁用态。安装成功即视为用户想用它，顺带启用。
-      const market = plugins.value.find((p) => p.id === "dsh-market");
-      if (market && market.disabled) {
-        await invoke<WhalitoPluginEntry[]>("toggle_plugin", {
-          id: "dsh-market",
-          enabled: true,
-        }).catch(() => {});
-      }
-      // 刷新本地插件状态并推送快照（分区「内置插件」tab 要看到安装后的变化）。
-      await loadPlugins();
-      pushSnapshot();
-      return;
-    }
     if (action === "restart-server") {
       await restartServer();
       embedNonce.value += 1;
@@ -1186,6 +1193,18 @@ async function processWhalitoMessage(msg: WhalitoMessage, eventOrigin: string) {
           return null;
         });
         whalitoVer.value = r ?? whalitoVer.value;
+        if (r) {
+          showOfficialDesktopTip(
+            r.updateAvailable
+              ? `发现鲸仔新版本 v${r.latest} · 也可考虑官方桌面端`
+              : "检查更新完成 · 当前已是最新版本",
+            r.updateAvailable
+              ? `当前版本 v${r.current}，新版本 v${r.latest} 可更新。`
+              : `当前版本 v${r.current}，已是最新。`,
+          );
+        } else {
+          showOfficialDesktopTip("本次检查更新未完成", "未获取到最新版本信息，可稍后重试。");
+        }
       }
       pushSnapshot();
       return;
@@ -1654,11 +1673,11 @@ onMounted(async () => {
       }
     }),
   );
-  // DSH 被插件（dsh-market 等）自重启后，鲸仔按端口接管新进程并发本事件。
+  // DSH 被插件热挂载等自重启后，鲸仔按端口接管新进程并发本事件。
   unlisteners.push(
     await listen<number>("server-restarted", async (e) => {
       server.value = await invoke<ServerStatus>("server_status").catch(() => server.value);
-      notice.value = `DSH 已自行重启（插件市场等触发），鲸仔已重新接管（新进程 ${e.payload}）`;
+      notice.value = `DSH 已自行重启（插件热挂载等触发），鲸仔已重新接管（新进程 ${e.payload}）`;
       // 内嵌页重载以恢复连接（iframe 因 :key 变化重建）。
       embedNonce.value += 1;
       window.setTimeout(() => {
@@ -1724,19 +1743,41 @@ onMounted(async () => {
   await Promise.all([loadSettings(), refreshLogs()]);
   // 状态快照（插件 / PATH）加载完成后补推一次，避免分区首屏 hello 拿到空数据
   // 而一直显示「查询中… / 空列表」（此前 load 完成后不推送，连接后 ping 停止）。
-  await Promise.all([loadMarketStatus(), loadPlugins(), loadDshPaths()]);
+  await Promise.all([loadPlugins(), loadDshPaths()]);
   pushSnapshot();
   platform.value = await invoke<string>("get_platform").catch(() => "windows");
   // 鲸仔自更新重启后：校验更新是否成功（标记一次性，读后即删）。
   invoke<UpdateMarkerResult | null>("whalito_update_result")
     .then((r) => {
       if (!r) return;
-      if (r.success) showToast(`已成功更新到 v${r.to}`, "");
-      else
+      if (r.success) {
+        showToast(`已成功更新到 v${r.to}`, "");
+        tipVersionToMarkOnClose.value = r.to;
+        showOfficialDesktopTip(`已成功更新到鲸仔 v${r.to}`, "感谢使用新版鲸仔。");
+      } else {
         error.value = `鲸仔更新未完成：当前仍为 v${r.from}，目标 v${r.to}，请重试或检查网络。`;
+      }
     })
     .catch(() => {});
   pollTimer = window.setInterval(refreshStatus, 3000);
+  // 更新或覆盖安装到当前版本后的首次启动：弹一次官方桌面端建议（含自更新
+  // 与手动安装覆盖两种路径；同一版本在用户关闭弹窗后才记为已提示）。
+  window.setTimeout(() => {
+    if (officialDesktopTipVisible.value || whalitoUpdating.value) return;
+    void invoke<WhalitoVersionInfo>("whalito_version_info")
+      .then((vi) => {
+        const ver = vi?.current ?? "";
+        if (!ver || officialDesktopTipVisible.value) return;
+        try {
+          if (localStorage.getItem(OFFICIAL_DESKTOP_TIP_SHOWN_KEY) === `${ver}|intro`) return;
+        } catch {
+          /* ignore */
+        }
+        tipVersionToMarkOnClose.value = ver;
+        showOfficialDesktopTip(`欢迎使用鲸仔 v${ver} · 官方桌面端提示`, "");
+      })
+      .catch(() => {});
+  }, 1200);
   await runFlow();
   // 自动检查更新（DSH）关闭时不启动静默版本查询（启动时初始检查 + 每 5 分钟
   // 轮询都属于「自动检查」；设置分区的手动「检查更新」按钮不受影响）。
@@ -2029,7 +2070,7 @@ watch([installingDsh, whalitoUpdating, busy], maybeShowUpdateNotice);
       </p>
 
       <!-- 整页两列 3:2。左列(3)：三状态卡（一行三张）在上 → 操作按钮在下 → 运行日志；
-           右列(2)：单列=插件管理 / 插件市场 / 关于。 -->
+           右列(2)：单列=插件管理 / 关于。 -->
       <div class="panel-grid">
         <div class="panel-left">
             <div class="panel-top-status">
@@ -2169,7 +2210,7 @@ watch([installingDsh, whalitoUpdating, busy], maybeShowUpdateNotice);
               </button>
             </div>
             <p class="hint">
-              插件市场安装的插件可能导致 DSH 启动失败；DSH 起不来时可在此先禁用再重启，保障服务优先可用。禁用≠卸载。
+              第三方插件可能导致 DSH 启动失败（市场请用 DSH 0.3 内置的「插件」市场）；DSH 起不来时可在此先禁用再重启，保障服务优先可用。禁用≠卸载。
             </p>
             <div v-if="plugins.length === 0" class="empty">暂无已安装插件</div>
             <div v-for="p in plugins" :key="p.id" class="plugin-row">
@@ -2182,20 +2223,11 @@ watch([installingDsh, whalitoUpdating, busy], maybeShowUpdateNotice);
                 <span v-if="p.builtin" class="plugin-note">鲸仔入口，不提供禁用</span>
               </div>
               <div class="plugin-actions">
-                <span v-if="p.installable && !p.installed" class="hint">未安装</span>
-                <span v-else class="hint" :class="p.disabled ? 'warn' : 'good'">
+                <span class="hint" :class="p.disabled ? 'warn' : 'good'">
                   {{ p.disabled ? "已禁用（重启后不加载）" : "已启用" }}
                 </span>
                 <button
-                  v-if="p.installable && !p.installed"
-                  class="ghost small"
-                  :disabled="!!busy"
-                  @click="syncMarket(true)"
-                >
-                  安装
-                </button>
-                <button
-                  v-else-if="!p.builtin"
+                  v-if="!p.builtin"
                   class="ghost small"
                   :disabled="pluginsBusy === p.id || !!busy"
                   @click="togglePluginEntry(p)"
@@ -2205,29 +2237,6 @@ watch([installingDsh, whalitoUpdating, busy], maybeShowUpdateNotice);
               </div>
             </div>
           </section>
-
-          <!-- 插件市场（dsh-market）：启动前自动预装，这里可手动检查 / 显式重装 -->
-          <div class="market-row">
-            <span class="hint">
-              插件市场：
-              <b>{{
-                marketInstalled
-                  ? "已就绪（DSH 设置页可见）"
-                  : marketOnce
-                    ? "已卸载（鲸仔不会自动装回）"
-                    : "未安装（首次启动时自动安装）"
-              }}</b>
-            </span>
-            <button class="ghost small" :disabled="!!busy" @click="syncMarket(false)">检查 / 安装</button>
-            <button
-              v-if="marketOnce && !marketInstalled"
-              class="ghost small"
-              :disabled="!!busy"
-              @click="syncMarket(true)"
-            >
-              重新安装
-            </button>
-          </div>
 
           <section class="card about panel-area-about">
             <div class="about-head">
@@ -2245,6 +2254,14 @@ watch([installingDsh, whalitoUpdating, busy], maybeShowUpdateNotice);
               <span v-if="env?.dshCompat" class="hint">
                 事件流：{{ env.dshCompat.protocol === "legacy-events" ? "旧版（legacy-events）" : "新版（remote-mux）" }}
               </span>
+            </div>
+            <div class="official-desktop-banner">
+              <p class="official-desktop-text">
+                DeepSeek Harness 官方已推出桌面客户端（同步更新、内置插件市场）。鲸仔为第三方客户端，更新可能滞后于 DSH 版本，建议优先安装官方桌面端。
+              </p>
+              <div class="row official-desktop-links">
+                <button type="button" class="ghost small" @click="openOfficialPage">前往官方介绍页下载 ↗</button>
+              </div>
             </div>
             <div class="row">
               <button class="primary" @click="runWizard">重新运行安装引导</button>
@@ -2399,9 +2416,32 @@ watch([installingDsh, whalitoUpdating, busy], maybeShowUpdateNotice);
         href="#"
         @click.prevent="openNoticeUrl"
       >查看详情 ↗</a>
+      <p class="official-desktop-inline-tip">
+        提示：DSH 已有官方桌面端，鲸仔更新可能滞后，也可
+        <a href="#" class="notice-link" @click.prevent="openOfficialPage">前往官方介绍页 ↗</a>。
+      </p>
       <div class="row notice-actions">
         <button class="ghost" @click="snoozeUpdate">暂不更新（24 小时内不再提醒）</button>
         <button class="primary" @click="updateFromPopup">立即更新</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 官方桌面端建议提示（更新/安装到本版本后首次进入、手动检查鲸仔更新时弹出） -->
+  <div v-if="officialDesktopTipVisible" class="modal-backdrop" @click.self="dismissOfficialDesktopTip">
+    <div class="modal notice-modal">
+      <div class="modal-head">
+        <h2>{{ officialDesktopTipTitle }}</h2>
+        <span class="notice-badge">提示</span>
+      </div>
+      <p v-if="officialDesktopTipNote" class="notice-target">{{ officialDesktopTipNote }}</p>
+      <p class="official-modal-desc">
+        DeepSeek Harness（DSH）官方现已提供桌面客户端，与 DSH 版本同步更新并内置插件市场。鲸仔（Whalito）是第三方桌面封装，适配和发布可能滞后于 DSH 新版本；若升级 DSH 后遇到界面异常或兼容问题，官方桌面端通常能更快获得支持。
+      </p>
+      <p class="official-modal-desc">建议您前往官方介绍页下载安装官方桌面端；您也可以继续留在鲸仔使用。</p>
+      <div class="row notice-actions">
+        <button class="ghost" @click="dismissOfficialDesktopTip">继续使用鲸仔</button>
+        <button class="primary" @click="closeTipToOfficialPage">前往官方介绍页下载 ↗</button>
       </div>
     </div>
   </div>

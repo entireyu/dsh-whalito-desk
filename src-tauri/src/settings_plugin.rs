@@ -11,22 +11,20 @@ use tauri::{AppHandle, Manager};
 use crate::state::{push_log, AppState};
 
 /// 一个内置插件包：cordis 条目 id、包名（同时是 node_modules 下的目录名）、
-/// 编译期嵌入的文件清单。
+/// 编译期嵌入的文件清单。鲸仔托管的内置包均为私有包（用户无法手动安装/升级），
+/// 同步统一按**内容比对**覆盖，不依赖版本号——避免「改了内嵌内容但忘了升
+/// package.json 版本」导致改动推不出去。
 pub struct PkgSpec {
     pub id: &'static str,
     pub name: &'static str,
     pub files: &'static [(&'static str, &'static str)],
-    /// 鲸仔独占托管的包（private、用户无法通过任何途径手动安装/升级）：
-    /// 同步按**内容比对**覆盖，不依赖版本号——避免「改了内嵌内容但忘了升
-    /// package.json 版本」时，版本感知（磁盘 ≥ 内置则跳过）导致改动永远
-    /// 推不出去的坑。对外可安装的包（npm 发布）必须保持版本感知。
-    pub force_sync: bool,
 }
 
-/// 内置插件包清单：鲸仔设置分区 + WebUI+ 增强。数组顺序即 patch.yml 中
-/// insert 行的顺序；修改文件内容无需改这里（include_str! 编译期自动跟随）。
-/// 注意：**改了 whalito-settings 的内容后仍应同步提升其 package.json 版本**
-/// （版本是用户可见/可诊断的推送信号）；force_sync 只是兜底，不是偷懒借口。
+/// 内置插件包清单（仅鲸仔设置分区 `whalito-settings`；原 WebUI+ 增强插件
+/// `dsh-webui-plus` 自 0.6.0 起下线——其剩余功能均已被 DSH 0.3 原生覆盖）。
+/// 数组顺序即 patch.yml 中 insert 行的顺序；修改文件内容无需改这里
+/// （include_str! 编译期自动跟随）。改了 whalito-settings 内容仍应同步提升
+/// 其 package.json 版本（用户可见/可诊断信号）。
 pub const PKGS: &[PkgSpec] = &[
     PkgSpec {
         id: "whalito-settings",
@@ -36,25 +34,8 @@ pub const PKGS: &[PkgSpec] = &[
             ("index.js", include_str!("../whalito-dsh-settings/index.js")),
             ("client.js", include_str!("../whalito-dsh-settings/client.js")),
         ],
-        force_sync: true,
-    },
-    PkgSpec {
-        id: "dsh-webui-plus",
-        name: "@entireyu/dsh-webui-plus",
-        files: &[
-            ("package.json", include_str!("../dsh-webui-plus/package.json")),
-            ("index.js", include_str!("../dsh-webui-plus/index.js")),
-            ("client.js", include_str!("../dsh-webui-plus/client.js")),
-        ],
-        force_sync: false,
     },
 ];
-
-/// 可禁用的内置插件 id 清单（patch 层 `- id: xxx` + `disabled: true` 覆盖行）。
-/// - dsh-webui-plus：鲸仔托管（patch 层 insert），禁用 = 标记块生成 disabled 覆盖行
-/// - dsh-market：插件市场（bundle 层，dsh plugin 安装），禁用 = 同样覆盖行
-/// whalito-settings 不在其中：禁用它即失去「鲸仔设置」入口，永不提供禁用。
-pub const DISABLEABLE_IDS: &[&str] = &["dsh-webui-plus", "dsh-market"];
 
 /// cordis.patch.yml 中的托管标记：同步只替换/追加这两个标记之间的块。
 const MARK_BEGIN: &str = "# ⟪ whalito-managed begin ⟫";
@@ -297,21 +278,14 @@ pub fn installed_bundles(profile: &Path) -> Vec<String> {
 /// - 已禁用的托管插件：**insert 行保留 + 追加 `- id: xxx` + `disabled: true` 覆盖行**
 ///   （cordis patch 顶层条目是「按 id 覆盖已有行」，没有 insert 创建的行就匹配
 ///   不到 → 禁用无效且 loader 警告；insert 创建行后覆盖行才能禁用）；
-/// - 不在 PKGS 中的可禁用插件（dsh-market：bundle 层行已存在）→ 只需覆盖行；
 /// - R1：PKGS 同名包已在 bundle 层**真正激活**（bundles 列出且包声明 dsh.bundle，
 ///   由调用方算出 active_bundles）→ 跳过 insert，避免同一插件两层各加载一次。
 fn managed_block(disabled_ids: &[&str], active_bundles: &[String]) -> String {
-    // 常量形态：extras = DISABLEABLE_IDS 中不属于 PKGS 的（dsh-market 等）。
-    let const_extras: Vec<String> = DISABLEABLE_IDS
-        .iter()
-        .filter(|id| !PKGS.iter().any(|p| p.id == **id))
-        .map(|s| s.to_string())
-        .collect();
-    managed_block_with(disabled_ids, active_bundles, &const_extras)
+    managed_block_with(disabled_ids, active_bundles, &[])
 }
 
 /// managed_block 的完整形态：extra_ids = 可禁用的「非 PKGS」loader 条目 id
-/// 池（常量 + bundle 层动态条目），被禁用时只输出覆盖行（行由包自身的
+/// 池（bundle 层动态条目），被禁用时只输出覆盖行（行由包自身的
 /// 补丁/insert 创建，无需鲸仔 insert）。
 fn managed_block_with(
     disabled_ids: &[&str],
@@ -332,8 +306,8 @@ fn managed_block_with(
             lines.push_str(&format!("\n- id: {}\n  disabled: true", pkg.id));
         }
     }
-    // 不在 PKGS 中的可禁用插件（dsh-market、用户经插件市场装的 bundle 层
-    // 插件）：loader 行由包自身 insert，标记块只输出覆盖行。
+    // 不在 PKGS 中的可禁用插件（用户自行安装的 bundle 层插件）：
+    // loader 行由包自身 insert，标记块只输出覆盖行。
     for extra in extra_ids {
         if disabled_ids.contains(&extra.as_str()) {
             lines.push_str(&format!("\n- id: {extra}\n  disabled: true"));
@@ -347,7 +321,7 @@ fn managed_block_with(
 
 /// bundle 层是否真的激活了该包：bundles 列出**且**包声明 `dsh.bundle`。
 /// 普通依赖（只有 dsh.client 或没有 dsh 声明）不会在 bundle 层 insert 任何行，
-/// 与标记块托管不冲突，不能据此跳过鲸仔的 insert（否则 WebUI+ 会凭空消失）。
+/// 与标记块托管不冲突，不能据此跳过鲸仔的 insert（否则托管插件会凭空消失）。
 fn bundle_layer_active(profile: &Path, name: &str) -> bool {
     let pkg_json = profile.join("node_modules").join(name).join("package.json");
     let Ok(text) = fs::read_to_string(&pkg_json) else {
@@ -407,7 +381,7 @@ struct BundleDisableEntry {
 /// （@deepseek-ai/*）、非鲸仔托管 PKGS 的包，从其补丁文件（package.json
 /// `dsh.bundle.patch`，默认 ./cordis.patch.yml）提取 loader 条目 id。
 /// 这类包正是「插件市场安装、可能在 loader 层打断 DSH 启动」的插件
-/// （如 dshmarket 1.29.2 事件）；禁用 = 标记块写 disabled 覆盖行，重启生效。
+/// ；禁用 = 标记块写 disabled 覆盖行，重启生效。
 fn bundle_disable_entries(profile: &Path) -> Vec<BundleDisableEntry> {
     let mut out = Vec::new();
     for bundle in active_bundles(profile) {
@@ -447,19 +421,13 @@ fn bundle_disable_entries(profile: &Path) -> Vec<BundleDisableEntry> {
     out
 }
 
-/// 可禁用的全部 id 池：鲸仔托管 PKGS（whalito-settings 除外，见 toggle 门禁）
-/// + 常量可禁用（dsh-market 未装时的兼容保留）+ bundle 层可禁用条目。
+/// 可禁用的全部 id 池：鲸仔托管 PKGS + bundle 层可禁用条目。
 /// 供禁用解析/权限判定使用；内容随 profile 现状动态变化。
 fn disableable_id_pool(profile: &Path) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for p in PKGS {
         if !out.contains(&p.id.to_string()) {
             out.push(p.id.to_string());
-        }
-    }
-    for extra in DISABLEABLE_IDS {
-        if !out.iter().any(|x| x == extra) {
-            out.push(extra.to_string());
         }
     }
     for entry in bundle_disable_entries(profile) {
@@ -472,14 +440,10 @@ fn disableable_id_pool(profile: &Path) -> Vec<String> {
 
 /// 解析现有 patch 中的禁用条目（顶格 `- id: <可禁用 id>` + 下一行 `disabled: true`）。
 /// 只认鲸仔可管理的 id；insert 块里的缩进 `- id:` 行不会误判。
-/// 常量形态：allowed = PKGS 全部 id + DISABLEABLE_IDS（兼容旧调用与测试）。
+/// 默认池形态：allowed = PKGS 全部 id（测试辅助）。
+#[cfg(test)]
 fn parse_disabled_ids(existing: &str) -> Vec<String> {
-    let mut allowed: Vec<String> = PKGS.iter().map(|p| p.id.to_string()).collect();
-    for extra in DISABLEABLE_IDS {
-        if !allowed.iter().any(|x| x == extra) {
-            allowed.push(extra.to_string());
-        }
-    }
+    let allowed: Vec<String> = PKGS.iter().map(|p| p.id.to_string()).collect();
     parse_disabled_ids_with(existing, &allowed)
 }
 
@@ -597,25 +561,20 @@ fn dedupe_managed_dups(existing: &str) -> String {
 /// 兼容旧版损坏标记：旧测试构建把 `⟪` 写成了 `隡`，先把它们规范化为
 /// 标准标记再处理，保证新旧版本间幂等、不产生重复标记块。
 /// 最后清理标记块外与托管插件重复的 insert 条目（升级残留去重）。
+#[cfg(test)]
 pub fn upsert_marker_block(existing: &str) -> String {
     upsert_marker_block_with(existing, &[], &[])
 }
 
-/// upsert 的完整形态：bundles = profile 的 bundle 层列表（R1：同名包已在
-/// bundle 层 → 标记块跳过 insert）；forced_disabled = 调用方显式指定的禁用
-/// 列表（toggle 命令用；同步流程传空、从现有文件解析）。
+/// upsert 的测试便捷形态（allowed 取默认 PKGS 池，不枚举 bundle 层动态条目）。
+#[cfg(test)]
 pub fn upsert_marker_block_with(existing: &str, bundles: &[String], forced_disabled: &[String]) -> String {
-    let mut allowed: Vec<String> = PKGS.iter().map(|p| p.id.to_string()).collect();
-    for extra in DISABLEABLE_IDS {
-        if !allowed.iter().any(|x| x == extra) {
-            allowed.push(extra.to_string());
-        }
-    }
+    let allowed: Vec<String> = PKGS.iter().map(|p| p.id.to_string()).collect();
     upsert_marker_block_with_allowed(existing, bundles, forced_disabled, &allowed)
 }
 
 /// upsert 的完整形态（动态 id 池）：allowed = 禁用解析允许的 id 池（PKGS
-/// 全部 id + 常量可禁用 + bundle 层动态条目，见 disableable_id_pool）。
+/// 全部 id + bundle 层动态条目，见 disableable_id_pool）。
 /// 重建时 PKGS 走 insert/覆盖分支，非 PKGS id 只输出 disabled 覆盖行。
 pub fn upsert_marker_block_with_allowed(
     existing: &str,
@@ -688,21 +647,9 @@ pub fn replace_marker_block(existing: &str, block: &str) -> String {
     }
 }
 
-/// 从 package.json 内容解析版本号（供"磁盘版本 ≥ 内置版本则跳过"比较）。
-fn pkg_version(package_json: &str) -> Option<(u64, u64, u64)> {
-    let v: serde_json::Value = serde_json::from_str(package_json).ok()?;
-    let ver = v.get("version")?.as_str()?;
-    crate::state::parse_semver(ver)
-}
-
-/// 把内置插件文件写入 profile 的 node_modules；按内容比对，返回是否有写入。
-/// 同步策略按包分两种：
-/// - `force_sync`（鲸仔独占托管、private 不可手动安装的包，如 whalito-settings）：
-///   **内容比对覆盖**，不依赖版本号——改了内嵌内容即使忘了升版本也会推送，
-///   彻底绕开「版本没升就推不出去」的坑；
-/// - 其余包（对外发布、用户可能手动安装/升级的 npm 包，如 dsh-webui-plus）：
-///   **版本感知**——磁盘版本 ≥ 内置版本则整体跳过（尊重用户手动安装/升级，
-///   升级鲸仔不降级覆盖用户内容）；仅当磁盘版本更低或未安装时才写入内置版本。
+/// 把内置插件文件写入 profile 的 node_modules；按内容比对覆盖，返回是否有写入。
+/// 内置包（whalito-settings）为鲸仔独占托管的私有包：内容不同即覆盖，
+/// 不依赖版本号——改了内嵌内容即使忘了升版本也会推送。
 ///
 /// R5：目标目录是**符号链接**（pnpm 依赖树的标准形态，`dsh plugin add` 装的
 /// 包都指向 .pnpm store）→ 整体跳过。绝不顺着符号链接写进 pnpm store 篡改
@@ -715,24 +662,6 @@ pub fn sync_package_files(profile: &Path) -> Result<bool, String> {
         if let Ok(meta) = fs::symlink_metadata(&pkg_dir) {
             if meta.file_type().is_symlink() {
                 continue;
-            }
-        }
-        if !pkg.force_sync {
-            // 版本感知（仅对可手动安装的公开包）：磁盘版本 ≥ 内置 → 跳过。
-            let builtin_json = pkg
-                .files
-                .iter()
-                .find(|(n, _)| *n == "package.json")
-                .map(|(_, c)| *c);
-            let disk_pkg_path = pkg_dir.join("package.json");
-            let disk_json = fs::read_to_string(&disk_pkg_path).ok();
-            let builtin_ver = builtin_json.and_then(pkg_version);
-            let disk_ver = disk_json.as_deref().and_then(pkg_version);
-            if let (Some(b), Some(d)) = (builtin_ver, disk_ver) {
-                if d >= b {
-                    // 用户安装的版本不低于内置：不覆盖，避免"已安装的插件被还原"。
-                    continue;
-                }
             }
         }
         for (name, content) in pkg.files {
@@ -836,25 +765,24 @@ pub struct PluginEntryView {
     pub description: String,
     /// 鲸仔自身组件（whalito-settings）：不提供禁用。
     pub builtin: bool,
-    /// 未安装时可由鲸仔安装（dshmarket 被用户卸载后的恢复入口）。
+        /// 是否可由鲸仔安装（当前无由鲸仔安装的插件，恒为 false；保留字段以兼容既有快照结构）。
     pub installable: bool,
-    /// 是否已安装（node_modules 有包 = 已就绪；dshmarket 看 bundle 层）。
+    /// 是否已安装（列表条目均为已安装，恒为 true）。
     pub installed: bool,
     /// 当前是否被禁用（patch 标记块内的 disabled 覆盖行）。
     pub disabled: bool,
 }
 
 /// 内置/可管理插件列表 + 当前状态（供「鲸仔设置」分区与面板展示）。
-/// 覆盖：鲸仔托管 PKGS（whalito-settings 内置不可禁、dsh-webui-plus）+ 
-/// dshmarket（已装走 bundle 层条目，未装给安装入口）+ 插件市场安装的
-/// 其他 bundle 层插件（描述取各自 package.json）。
+/// 覆盖：鲸仔托管 PKGS（whalito-settings 内置不可禁）+
+/// 用户自行安装的第三方 bundle 层插件（描述取各自 package.json）。
+/// 第三方插件市场自 DSH 0.3 起由官方内置市场承担，不再托管或预装。
 #[tauri::command]
 pub fn plugins_status(_app: AppHandle) -> Vec<PluginEntryView> {
     let profile = profile_dir();
     let patch = fs::read_to_string(profile.join("cordis.patch.yml")).unwrap_or_default();
     let allowed = disableable_id_pool(&profile);
     let disabled = parse_disabled_ids_with(&patch, &allowed);
-    let bundles = installed_bundles(&profile);
     let is_disabled = |id: &str| disabled.iter().any(|d| d == id);
     let mut out: Vec<PluginEntryView> = Vec::new();
     for pkg in PKGS {
@@ -862,37 +790,18 @@ pub fn plugins_status(_app: AppHandle) -> Vec<PluginEntryView> {
         out.push(PluginEntryView {
             id: pkg.id.to_string(),
             name: pkg.name.to_string(),
-            description: match pkg.id {
-                "whalito-settings" => "鲸仔设置分区：内嵌页里鲸仔配置、服务器控制与版本信息的入口。".to_string(),
-                _ => "WebUI+ 增强：DSH 网页界面的实用增强（版本徽标、推荐卡片等）。".to_string(),
-            },
+            description: "鲸仔设置分区：内嵌页里鲸仔配置、服务器控制与版本信息的入口。".to_string(),
             builtin,
             installable: false,
             installed: true,
             disabled: !builtin && is_disabled(pkg.id),
         });
     }
-    // dsh-market 未安装时保留安装入口行（已装时走 bundle 层条目，见下）。
-    let market_installed = bundles.iter().any(|b| b == crate::market::MARKET_PKG);
-    if !market_installed {
-        out.push(PluginEntryView {
-            id: "dsh-market".to_string(),
-            name: crate::market::MARKET_PKG.to_string(),
-            description: "插件市场：在 DSH 设置页内浏览、搜索并安装社区插件（含热挂载与自重启）。".to_string(),
-            builtin: false,
-            installable: true,
-            installed: false,
-            disabled: false,
-        });
-    }
-    // bundle 层可禁用条目（含已装的 dsh-market 与市场装的其他插件）。
+    // 用户自行安装的 bundle 层可禁用条目。
     for entry in bundle_disable_entries(&profile) {
         let entry_id = entry.id.clone();
         let description = if entry.description.is_empty() {
-            format!("插件市场安装的 bundle 插件（{}）。", entry.pkg)
-        } else if entry.id == "dsh-market" {
-            // dsh-market 有既定中文描述，覆盖英文包描述。
-            "插件市场：在 DSH 设置页内浏览、搜索并安装社区插件（含热挂载与自重启）。".to_string()
+            format!("第三方 bundle 插件（{}）。", entry.pkg)
         } else {
             entry.description
         };
@@ -994,37 +903,32 @@ mod tests {
         assert!(out.contains(MARK_BEGIN));
         assert!(out.contains(MARK_END));
         assert!(block_has_all_pkgs(&out));
-        // 每个包都有对应 id 行（name 去掉 scope 前缀）。
         assert!(out.contains("id: whalito-settings"));
-        assert!(out.contains("id: dsh-webui-plus"));
+        assert!(!out.contains("dsh-webui-plus"), "下线的 WebUI+ 不应再写入标记块");
     }
 
     #[test]
     fn managed_block_emits_disabled_overrides() {
-        // 禁用 webui-plus（PKGS）：insert 行保留 + disabled 覆盖行——
+        // PKGS 分支：insert 行保留 + disabled 覆盖行——
         // patch 顶层条目只能覆盖「已存在」的行，没有 insert 覆盖会落空。
-        let block = managed_block(&["dsh-webui-plus"], &[]);
-        assert!(block.contains("- id: dsh-webui-plus\n  disabled: true"));
-        assert!(block.contains("name: '@entireyu/dsh-webui-plus'"), "禁用时必须保留 insert 行：{block}");
-        // whalito-settings 不受影响（不可禁用，仍 insert）。
-        assert!(block.contains("id: whalito-settings"));
-        assert!(block.contains("name: '@entireyu/whalito-dsh-settings'"));
-        // dshmarket（不在 PKGS，bundle 层行由包自身 insert）→ 只需覆盖行。
-        let block2 = managed_block(&["dsh-market"], &[]);
-        assert!(block2.contains("- id: dsh-market\n  disabled: true"));
-        assert!(block2.contains("name: '@entireyu/dsh-webui-plus'"));
+        let block = managed_block(&["whalito-settings"], &[]);
+        assert!(block.contains("- id: whalito-settings\n  disabled: true"));
+        assert!(block.contains("name: '@entireyu/whalito-dsh-settings'"), "禁用时必须保留 insert 行：{block}");
+        // 非 PKGS 的动态 bundle 条目（行由包自身 insert）→ 只需覆盖行。
+        let block2 = managed_block_with(&["my-extra"], &[], &["my-extra".to_string()]);
+        assert!(block2.contains("- id: my-extra\n  disabled: true"));
+        assert!(block2.contains("name: '@entireyu/whalito-dsh-settings'"));
     }
 
     #[test]
     fn managed_block_skips_bundles_managed_pkgs() {
         // R1：bundle 层「真正激活」的同名包（active_bundles 由调用方算出）→ 跳过 insert。
-        let active = vec!["@entireyu/dsh-webui-plus".to_string()];
+        let active = vec!["@entireyu/whalito-dsh-settings".to_string()];
         let block = managed_block(&[], &active);
-        assert!(!block.contains("name: '@entireyu/dsh-webui-plus'"));
-        assert!(block.contains("name: '@entireyu/whalito-dsh-settings'"));
-        // 未激活 → 照常 insert（普通依赖不算，否则 WebUI+ 会凭空消失）。
+        assert!(!block.contains("name: '@entireyu/whalito-dsh-settings'"));
+        // 未激活 → 照常 insert。
         let block2 = managed_block(&[], &[]);
-        assert!(block2.contains("name: '@entireyu/dsh-webui-plus'"));
+        assert!(block2.contains("name: '@entireyu/whalito-dsh-settings'"));
     }
 
     #[test]
@@ -1066,32 +970,32 @@ mod tests {
         // 顶格 `- id:` + disabled: true 才是禁用条目；insert 块的缩进 id 不算。
         let patch = format!(
             "{MARK_BEGIN}\n\
-             - insert:\n    - id: dsh-webui-plus\n      name: 'x'\n\
-             - id: dsh-market\n  disabled: true\n\
+             - insert:\n    - id: whalito-settings\n      name: 'x'\n\
+             - id: my-extra\n  disabled: true\n\
              {MARK_END}\n\
-             - insert:\n    - id: dsh-market\n      name: 'y'\n"
+             - insert:\n    - id: my-extra\n      name: 'y'\n"
         );
-        let ids = parse_disabled_ids(&patch);
-        assert_eq!(ids, vec!["dsh-market".to_string()]);
-        // 无禁用内容 → 空。
+        let ids = parse_disabled_ids_with(&patch, &["my-extra".to_string()]);
+        assert_eq!(ids, vec!["my-extra".to_string()]);
+        assert!(parse_disabled_ids(&patch).is_empty());
         assert!(parse_disabled_ids("# 注释\n[]\n").is_empty());
     }
 
     #[test]
     fn disabled_state_survives_sync_and_toggle_roundtrip() {
-        // 禁用 dshmarket → 标记块含覆盖行；再次 upsert（模拟下次同步）幂等。
+        // 禁用第三方 bundle 插件 my-extra → 标记块含覆盖行；再次 upsert（模拟下次同步）幂等。
         let base = "# 用户注释\n[]\n";
-        let once = upsert_marker_block_with(base, &[], &["dsh-market".to_string()]);
-        assert!(once.contains("- id: dsh-market\n  disabled: true"));
-        let twice = upsert_marker_block_with(&once, &[], &[]);
+        let allowed = vec!["my-extra".to_string()];
+        let once = upsert_marker_block_with_allowed(base, &[], &["my-extra".to_string()], &allowed);
+        assert!(once.contains("- id: my-extra\n  disabled: true"));
+        let twice = upsert_marker_block_with_allowed(&once, &[], &[], &allowed);
         assert_eq!(once, twice);
-        // 启用：权威列表重建（replace 路径）→ 覆盖行被移除、insert 恢复。
-        let disabled: Vec<String> = Vec::new();
-        let block = managed_block(&[], &[]);
+        // 启用：权威列表重建（replace 路径）→ 覆盖行被移除、托管 insert 保留。
+        let extra_ids: Vec<String> = vec!["my-extra".to_string()];
+        let block = managed_block_with(&[], &[], &extra_ids);
         let reenabled = replace_marker_block(&once, &block);
-        assert!(!reenabled.contains("- id: dsh-market"));
-        assert!(reenabled.contains("name: '@entireyu/dsh-webui-plus'"));
-        // 用户注释保留。
+        assert!(!reenabled.contains("\n- id: my-extra\n  disabled: true"), "{reenabled}");
+        assert!(reenabled.contains("name: '@entireyu/whalito-dsh-settings'"));
         assert!(reenabled.starts_with("# 用户注释\n"));
     }
 
@@ -1212,141 +1116,36 @@ mod tests {
     }
 
     #[test]
-    fn force_sync_pkg_overrides_same_version_content() {
+    fn sync_pkg_overrides_same_version_content() {
         // 防再犯（0.5.0 踩过的坑）：whalito-settings 内容变更但版本号没升
-        // （磁盘版本 == 内置版本）→ force_sync 必须仍按内容覆盖推送。
+        // （磁盘版本 == 内置版本）→ 必须仍按内容覆盖推送。
         let base = std::env::temp_dir().join(format!("whalito-fsync-test-{}", std::process::id()));
         let profile = base.join("profiles").join("web");
         let _ = fs::remove_dir_all(&base);
         let pkg_dir = profile.join("node_modules").join(PKGS[0].name);
         fs::create_dir_all(&pkg_dir).unwrap();
-        // 磁盘 package.json 与内置同版本（0.2.2），但 client.js 是旧内容。
         let same_ver = r#"{"name":"@entireyu/whalito-dsh-settings","version":"0.2.2"}"#;
         fs::write(pkg_dir.join("package.json"), same_ver).unwrap();
         fs::write(pkg_dir.join("client.js"), "// 旧内容\n").unwrap();
         assert!(sync_package_files(&profile).unwrap());
         let written = fs::read_to_string(pkg_dir.join("client.js")).unwrap();
-        assert!(
-            !written.contains("// 旧内容"),
-            "force_sync 包内容不同必须覆盖：{written}"
-        );
+        assert!(!written.contains("// 旧内容"), "托管包内容不同必须覆盖：{written}");
         // 幂等：内容相同后不再写。
         assert!(!sync_package_files(&profile).unwrap());
         let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn sync_package_files_respects_newer_installed_version() {
-        // 磁盘上已存在更高版本（用户手动安装/升级过）→ 同步不降级覆盖。
-        let base = std::env::temp_dir().join(format!("whalito-ver-test-{}", std::process::id()));
-        let profile = base.join("profiles").join("web");
-        let _ = fs::remove_dir_all(&base);
-        let pkg_dir = profile.join("node_modules").join(PKGS[1].name);
-        fs::create_dir_all(&pkg_dir).unwrap();
-        // 写入一个版本比内置更高的 package.json（如 0.2.0）与"用户自定义"的 client.js。
-        let newer = r#"{"name":"@entireyu/dsh-webui-plus","version":"0.2.0"}"#;
-        fs::write(pkg_dir.join("package.json"), newer).unwrap();
-        let custom = "// 用户自定义内容\n";
-        fs::write(pkg_dir.join("client.js"), custom).unwrap();
-        // 首次同步：whalito-settings 未安装会写入（整体 changed=true），
-        // 但 dsh-webui-plus 版本更高必须跳过覆盖。
-        sync_package_files(&profile).unwrap();
-        assert_eq!(
-            fs::read_to_string(pkg_dir.join("package.json")).unwrap(),
-            newer,
-            "版本更高的 package.json 不应被降级覆盖"
-        );
-        assert_eq!(
-            fs::read_to_string(pkg_dir.join("client.js")).unwrap(),
-            custom,
-            "用户自定义 client.js 不应被覆盖"
-        );
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn sync_package_files_upgrades_older_version() {
-        // 磁盘版本低于内置（旧鲸仔装的）→ 正常覆盖为内置版本。
-        let base = std::env::temp_dir().join(format!("whalito-upg-test-{}", std::process::id()));
-        let profile = base.join("profiles").join("web");
-        let _ = fs::remove_dir_all(&base);
-        let pkg_dir = profile.join("node_modules").join(PKGS[1].name);
-        fs::create_dir_all(&pkg_dir).unwrap();
-        fs::write(pkg_dir.join("package.json"), r#"{"name":"@entireyu/dsh-webui-plus","version":"0.0.9"}"#).unwrap();
-        assert!(sync_package_files(&profile).unwrap());
-        let written = fs::read_to_string(pkg_dir.join("package.json")).unwrap();
-        // 内置版本从 PKGS 现取，避免每次提升 webui-plus 版本都要回来改这个字面量。
-        let builtin_ver = bundled_webui_plus_version();
-        assert!(
-            written.contains(&format!("\"{builtin_ver}\"")),
-            "应升级为内置版本 {builtin_ver}：{written}"
-        );
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    /// 内置插件的 `PLUGIN_VERSION` 必须与 package.json 的 version 一致：
-    /// 设置页显示的是前者，而托管同步的版本感知判定用的是后者。
-    #[test]
-    fn bundled_webui_plus_version_matches_package_json() {
-        let version = bundled_webui_plus_version();
-        let client = PKGS[1]
-            .files
-            .iter()
-            .find(|(n, _)| *n == "client.js")
-            .map(|(_, c)| *c)
-            .unwrap();
-        assert!(
-            client.contains(&format!("var PLUGIN_VERSION = '{version}';")),
-            "client.js 的 PLUGIN_VERSION 必须与 package.json 的 {version} 同步"
-        );
-    }
-
-    /// 产品决策：WebUI+ 的「对话锚点」（`showChatMap`）默认关闭。
-    /// 默认值藏在手写 bundle 的 `DEFAULT_SETTINGS` 里，没有任何运行时用例覆盖，
-    /// 这里把它钉住，避免后续改动悄悄改回默认开启。
-    #[test]
-    fn bundled_webui_plus_defaults_chat_map_off() {
-        let client = PKGS[1]
-            .files
-            .iter()
-            .find(|(n, _)| *n == "client.js")
-            .map(|(_, c)| *c)
-            .unwrap();
-        assert!(client.contains("showChatMap: false"), "对话锚点应默认关闭");
-        assert!(
-            !client.contains("showChatMap: true"),
-            "不应残留默认开启的写法"
-        );
-    }
-
-    /// 从内嵌 package.json 读 WebUI+ 版本（PKGS[1] = dsh-webui-plus）。
-    fn bundled_webui_plus_version() -> String {
-        let pkg = PKGS[1]
-            .files
-            .iter()
-            .find(|(n, _)| *n == "package.json")
-            .map(|(_, c)| *c)
-            .unwrap();
-        serde_json::from_str::<serde_json::Value>(pkg).unwrap()["version"]
-            .as_str()
-            .unwrap()
-            .to_string()
-    }
-
-    #[test]
     fn dedupes_duplicate_managed_insert_outside_block() {
-        // 升级残留：标记块外还有一条与托管插件完全一致的 insert（用户旧版手动
-        // 安装或旧同步残留）→ 应被删除，避免同一插件被 insert 两次。
+        // 升级残留：标记块外还有一条与托管插件完全一致的 insert → 应被删除，
+        // 避免同一插件被 insert 两次。
         let dup = format!(
             "{MARK_BEGIN}\n\
              - insert:\n    - id: whalito-settings\n      name: '@entireyu/whalito-dsh-settings'\n\
-             - insert:\n    - id: dsh-webui-plus\n      name: '@entireyu/dsh-webui-plus'\n\
              {MARK_END}\n\
-             - insert:\n    - id: dsh-webui-plus\n      name: '@entireyu/dsh-webui-plus'\n"
+             - insert:\n    - id: whalito-settings\n      name: '@entireyu/whalito-dsh-settings'\n"
         );
         let out = upsert_marker_block(&dup);
-        // 标记块外的重复条目被清掉；标记块内保留一份。
-        assert_eq!(out.matches("name: '@entireyu/dsh-webui-plus'").count(), 1);
         assert_eq!(out.matches("name: '@entireyu/whalito-dsh-settings'").count(), 1);
         assert!(block_has_all_pkgs(&out));
     }
@@ -1367,8 +1166,8 @@ mod tests {
     #[test]
     fn dedupe_is_idempotent_with_dups() {
         let dup = format!(
-            "{MARK_BEGIN}\n- insert:\n    - id: dsh-webui-plus\n      name: '@entireyu/dsh-webui-plus'\n{MARK_END}\n\
-             - insert:\n    - id: dsh-webui-plus\n      name: '@entireyu/dsh-webui-plus'\n"
+            "{MARK_BEGIN}\n- insert:\n    - id: whalito-settings\n      name: '@entireyu/whalito-settings'\n{MARK_END}\n\
+             - insert:\n    - id: whalito-settings\n      name: '@entireyu/whalito-settings'\n"
         );
         let once = upsert_marker_block(&dup);
         let twice = upsert_marker_block(&once);
@@ -1379,15 +1178,15 @@ mod tests {
 
     #[test]
     fn dedupes_user_installed_dup_before_block() {
-        // 用户曾手动安装 dsh-webui-plus：条目写在标记块**之前**（旧版鲸仔
-        // 只托管 whalito-settings 时用户手动加的），升级后标记块托管同 id →
+        // 用户曾在标记块**之前**手写托管插件的 insert（旧版鲸仔残留或手动添加），
+        // 标记块托管同 id 时 →
         // 必须只保留标记块内一份，否则 DSH 报重复插件起不来。
         let input = format!(
-            "- insert:\n    - id: dsh-webui-plus\n      name: '@entireyu/dsh-webui-plus'\n\
+            "- insert:\n    - id: whalito-settings\n      name: '@entireyu/whalito-settings'\n\
              {MARK_BEGIN}\n- insert:\n    - id: whalito-settings\n      name: '@entireyu/whalito-dsh-settings'\n{MARK_END}\n"
         );
         let out = upsert_marker_block(&input);
-        assert_eq!(out.matches("id: dsh-webui-plus").count(), 1, "块前重复条目应被清理：{out}");
+        assert_eq!(out.matches("id: whalito-settings").count(), 1, "块前重复条目应被清理：{out}");
         assert!(block_has_all_pkgs(&out));
         // 幂等。
         assert_eq!(upsert_marker_block(&out), out);
@@ -1398,11 +1197,11 @@ mod tests {
         // 用户手写的条目可能只有 `- id:` 没有 `name:`（或名字写法不同）——
         // id 是唯一标识，按 id 去重。
         let input = format!(
-            "{MARK_BEGIN}\n- insert:\n    - id: dsh-webui-plus\n      name: '@entireyu/dsh-webui-plus'\n{MARK_END}\n\
-             - insert:\n    - id: dsh-webui-plus\n"
+            "{MARK_BEGIN}\n- insert:\n    - id: whalito-settings\n      name: '@entireyu/whalito-settings'\n{MARK_END}\n\
+             - insert:\n    - id: whalito-settings\n"
         );
         let out = upsert_marker_block(&input);
-        assert_eq!(out.matches("id: dsh-webui-plus").count(), 1, "无 name 的重复条目也应清理：{out}");
+        assert_eq!(out.matches("id: whalito-settings").count(), 1, "无 name 的重复条目也应清理：{out}");
         assert!(block_has_all_pkgs(&out));
     }
 
@@ -1410,12 +1209,12 @@ mod tests {
     fn dedupes_dup_with_quoted_id() {
         // 用户手写 id 可能带引号（YAML 合法）——按 id 值去重。
         let input = format!(
-            "{MARK_BEGIN}\n- insert:\n    - id: dsh-webui-plus\n      name: '@entireyu/dsh-webui-plus'\n{MARK_END}\n\
-             - insert:\n    - id: 'dsh-webui-plus'\n      name: '@entireyu/dsh-webui-plus'\n"
+            "{MARK_BEGIN}\n- insert:\n    - id: whalito-settings\n      name: '@entireyu/whalito-settings'\n{MARK_END}\n\
+             - insert:\n    - id: 'whalito-settings'\n      name: '@entireyu/whalito-settings'\n"
         );
         let out = upsert_marker_block(&input);
-        assert_eq!(out.matches("id: dsh-webui-plus").count(), 1, "带引号 id 的重复条目也应清理：{out}");
-        assert_eq!(out.matches("id: 'dsh-webui-plus'").count(), 0);
+        assert_eq!(out.matches("id: whalito-settings").count(), 1, "带引号 id 的重复条目也应清理：{out}");
+        assert_eq!(out.matches("id: 'whalito-settings'").count(), 0);
         assert!(block_has_all_pkgs(&out));
     }
 
@@ -1424,8 +1223,8 @@ mod tests {
         // 块外 `- insert:` 同时含用户插件 + 托管插件（多条目块）→ 不能整体删，
         // 保守保留（至少不删用户插件；托管的由标记块内权威条目保证加载）。
         let input = format!(
-            "{MARK_BEGIN}\n- insert:\n    - id: dsh-webui-plus\n      name: '@entireyu/dsh-webui-plus'\n{MARK_END}\n\
-             - insert:\n    - id: dsh-webui-plus\n      name: '@entireyu/dsh-webui-plus'\n    - id: my-ui\n      name: 'my-ui'\n"
+            "{MARK_BEGIN}\n- insert:\n    - id: whalito-settings\n      name: '@entireyu/whalito-settings'\n{MARK_END}\n\
+             - insert:\n    - id: whalito-settings\n      name: '@entireyu/whalito-settings'\n    - id: my-ui\n      name: 'my-ui'\n"
         );
         let out = upsert_marker_block(&input);
         assert!(out.contains("id: my-ui"), "用户插件条目必须保留：{out}");
@@ -1505,7 +1304,7 @@ mod tests {
     // —— bundle 层插件禁用（0.5.2 插件管理）——
 
     /// 构造含 bundle 层插件的 profile 临时目录：
-    /// bundles = [@deepseek-ai/dsh-base（内核）, dshmarket, my-plugin]，
+    /// bundles = [@deepseek-ai/dsh-base（内核）, third-party-mkt, my-plugin]，
     /// 后两个包带 `dsh.bundle.patch` 与补丁文件（多形态 id）。
     fn fixture_profile_with_bundles() -> PathBuf {
         // 该夹具被多个测试并发调用；用自增序号保证每个调用拿到唯一临时目录，
@@ -1522,11 +1321,11 @@ mod tests {
         fs::create_dir_all(&profile).unwrap();
         fs::write(
             profile.join("package.json"),
-            r#"{"dsh":{"profile":{"bundles":["@deepseek-ai/dsh-base","dshmarket","my-plugin"]}}}"#,
+            r#"{"dsh":{"profile":{"bundles":["@deepseek-ai/dsh-base","third-party-mkt","my-plugin"]}}}"#,
         )
         .unwrap();
         let pkgs: &[(&str, &str, &str)] = &[
-            ("dshmarket", "插件市场", "- insert:\n    - id: dsh-market\n      name: 'dshmarket'\n"),
+            ("third-party-mkt", "第三方工具包", "- insert:\n    - id: third-party-entry\n      name: 'third-party-mkt'\n"),
             (
                 "my-plugin",
                 "我的增强插件",
@@ -1588,15 +1387,15 @@ mod tests {
         let profile = fixture_profile_with_bundles();
         let entries = bundle_disable_entries(&profile);
         let _ = fs::remove_dir_all(profile.parent().unwrap().parent().unwrap());
-        // dsh-base（内核）不在其中；dshmarket 与 my-plugin 的 loader id 都在。
+        // dsh-base（内核）不在其中；第三方 bundle 包与 my-plugin 的 loader id 都在。
         let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
         assert!(!ids.contains(&"dsh-base"));
-        assert!(ids.contains(&"dsh-market"));
+        assert!(ids.contains(&"third-party-entry"));
         assert!(ids.contains(&"my-fancy"));
         assert!(ids.contains(&"my-extra"));
-        let market = entries.iter().find(|e| e.id == "dsh-market").unwrap();
-        assert_eq!(market.pkg, "dshmarket");
-        assert_eq!(market.description, "插件市场");
+        let third = entries.iter().find(|e| e.id == "third-party-entry").unwrap();
+        assert_eq!(third.pkg, "third-party-mkt");
+        assert_eq!(third.description, "第三方工具包");
         let fancy = entries.iter().find(|e| e.id == "my-fancy").unwrap();
         assert_eq!(fancy.description, "我的增强插件");
     }
@@ -1606,25 +1405,22 @@ mod tests {
         let profile = fixture_profile_with_bundles();
         let pool = disableable_id_pool(&profile);
         let _ = fs::remove_dir_all(profile.parent().unwrap().parent().unwrap());
-        for expect in ["whalito-settings", "dsh-webui-plus", "dsh-market", "my-fancy", "my-extra"] {
+        for expect in ["whalito-settings", "third-party-entry", "my-fancy", "my-extra"] {
             assert!(pool.iter().any(|x| x == expect), "池应包含 {expect}：{pool:?}");
         }
         assert!(!pool.iter().any(|x| x == "dsh-base"), "内核 bundle 不得入池");
+        // 未安装的第三方 dshmarket 不再有任何特殊常驻条目（旧版会在池里额外塞 dsh-market）。
+        assert!(!pool.iter().any(|x| x == "dsh-market"), "未安装的 dsh-market 不应出现在禁用池");
+        assert!(!pool.iter().any(|x| x == "dsh-webui-plus"), "已下线的 dsh-webui-plus 不应再出现在禁用池");
     }
 
     #[test]
     fn managed_block_with_only_emits_disabled_extra_overrides() {
         let extras = vec!["my-fancy".to_string(), "my-extra".to_string()];
-        let block = managed_block_with(&["my-fancy", "dsh-webui-plus"], &[], &extras);
+        let block = managed_block_with(&["my-fancy", "whalito-settings"], &[], &extras);
         assert!(block.contains("- id: my-fancy\n  disabled: true"), "{block}");
-        assert!(
-            !block.contains("id: my-extra"),
-            "未禁用的 extra 不输出覆盖行：{block}"
-        );
-        assert!(
-            block.contains("- id: dsh-webui-plus\n  disabled: true"),
-            "PKGS 分支仍需输出覆盖行：{block}"
-        );
+        assert!(!block.contains("id: my-extra"), "未禁用的 extra 不输出覆盖行：{block}");
+        assert!(block.contains("- id: whalito-settings\n  disabled: true"), "PKGS 分支仍需输出覆盖行：{block}");
     }
 
     #[test]
@@ -1656,7 +1452,6 @@ mod tests {
         );
         let allowed = vec![
             "whalito-settings".to_string(),
-            "dsh-webui-plus".to_string(),
             "my-extra".to_string(),
         ];
         // 禁用 → 覆盖行出现。

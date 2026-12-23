@@ -4,6 +4,21 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.6.0] - 2026-12-23
+
+### 新增
+- **适配 DSH `0.3.0-rc.4`**：版本兼容上限 `DSH_VERIFIED_MAX` 升至 `0.3.0-rc.4`。
+- **官方桌面端迁移提示**：DSH 已推出官方桌面客户端而鲸仔作为第三方封装更新存在滞后，新增主动建议安装官方桌面端的提示——① 更新/覆盖安装到当前版本后的首次启动弹一次（用户关闭弹窗才按版本号记入 localStorage，避免启动刷新误吞标记；自更新成功回调亦触发）；② 手动「检查鲸仔更新」（管理后台「关于」卡片与内嵌「鲸仔设置」分区均覆盖）完成后弹出检查结果与官方桌面端建议；③ 管理后台「关于」卡片常驻提示条与后台更新弹窗内附官方桌面端入口。统一只跳转官方介绍页 `https://www.deepseek.com/harness/`（不写死安装包直链，避免官方链接变更失效），经 `open_url` 用系统默认浏览器打开。
+- 内置鲸仔设置分区插件 `@entireyu/whalito-dsh-settings` 升级至 `0.2.13`（「内置插件」列表仅保留此项与第三方 bundle 插件）。
+
+### 变更
+- **内嵌 DSH 跨站 403 白屏根治**：DSH `0.3.0-rc.4` 在 cookie 认证前无条件拒绝 `sec-fetch-site: cross-site`（`--trusted-host` 与 `WebResourceRequested` 中 `RemoveHeader` 均无效）。改为在主窗口 WebView2 上对发往本机 loopback 的 GET 文档导航做同源接管：Rust `ureq` 抓取 HTML（手动跟随 303、同步会话 cookie 到 CookieManager 与状态），以 `SetResponse` 返回给源站为 `http://127.0.0.1:<port>` 的 iframe；后续子资源、API 与 WebSocket 均同源原生通过栅栏。
+- 主窗口与桌宠 WebView2 显式共用应用本地数据目录下的 `webview2` 子目录，避免默认 `EBWebView` 被残留进程锁定时窗口创建失败。
+
+### 移除
+- **移除内置预置插件 `@entireyu/dsh-webui-plus`（WebUI+ 增强）**：逐项对照 DSH `0.3.0-rc.4` 运行包确认，其全部能力均已被官方原生覆盖——侧边栏原生筛选归档会话、原生「轮次导航」跳转条（`TurnNavigator`）、「性能与用量」默认即为「详细」档（`DEFAULT_PERFORMANCE_USAGE = 'detailed'`，每轮展示提供方/模型、未缓存/缓存输入、输出/推理 token、缓存命中率及 TTFT/TPS）、失败后输入框主按钮原生变为「继续生成」（`inputHub.retry` 服务端续跑）、原生错误码徽标与 `ModelRetryItem` 重试详情展开。原插件设置页仅剩鲸仔推广卡片，无独立保留价值，且手写 bundle 易受插槽契约变动影响（`turnTail` `chain`→`list` 报错）。因此不再内嵌、同步或在 `cordis.patch.yml` 托管 insert 该插件，「内置插件」列表不再显示其开关项；`PKGS` 精简为仅私有托管的 `whalito-settings`（「鲸仔设置」分区不受影响），移除仅服务于公开包同步的版本感知分支。升级后 `cordis.patch.yml` 标记块内的托管 insert 会在同步重建时自动移除（标记块外用户自写条目遵循「不动用户内容」原则保留）。
+- **移除第三方插件市场 `dshmarket`（dsh-market）集成**：DSH 0.3 已内置官方插件市场（`dsh-plugin-market`）。鲸仔不再自动预装或自动升级 `dshmarket`，移除面板中的「插件市场 检查/重装」行、「内置插件」列表中的 `dsh-market` 常驻安装入口及对应 IPC（`market_status` / `sync_market_plugin`）。保留通用能力：用户自行安装的第三方 bundle 插件仍可在「插件管理」中禁用/启用（应急保启动），服务器因插件触发自重启时的端口接管逻辑保留并移至 `state.rs`。
+
 ## [0.5.3] - 2026-09-10
 
 ### 新增

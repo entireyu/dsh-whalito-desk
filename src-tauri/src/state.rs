@@ -375,7 +375,7 @@ pub const DSH_LEGACY_EVENTS_MAX: &str = "0.1.1-rc.2";
 /// 鲸仔本次验证过的 DSH 版本下限（含）。
 pub const DSH_MIN_SUPPORTED: &str = "0.1.1-rc.2";
 /// 鲸仔本次验证过的 DSH 版本上限（含）；高于此值属未验证区间。
-pub const DSH_VERIFIED_MAX: &str = "0.1.5-rc.1";
+pub const DSH_VERIFIED_MAX: &str = "0.3.0-rc.4";
 
 /// 桌宠应使用的事件流协议。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -615,7 +615,7 @@ pub fn clean_url(url: &str) -> String {
 }
 
 /// 从一条 Set-Cookie 头里取出 `name=value` 对（忽略 Max-Age/Path 等属性）。
-fn cookie_pair(header: &str) -> Option<String> {
+pub(crate) fn cookie_pair(header: &str) -> Option<String> {
     let pair = header.split(';').next()?.trim();
     let (name, value) = pair.split_once('=')?;
     if name.is_empty() || value.is_empty() || !name.starts_with("dsh-auth-") {
@@ -1555,6 +1555,30 @@ fn _unused_order() -> Ordering {
     Ordering::SeqCst
 }
 
+/// 自重启接管时端口探测的重试次数与间隔。
+/// 第三方插件热挂载自重启的 detached helper 在旧进程退出、端口释放后才拉起新进程
+/// （Windows 还带 300ms TIME_WAIT 缓冲），从退出到新进程可服务通常 1~3 秒；
+/// 500ms × 20 = 10 秒窗口覆盖慢启动，超时按普通退出处理（external 兜底）。
+pub const TAKEOVER_RETRIES: usize = 20;
+pub const TAKEOVER_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// 自重启接管判定（纯函数）：旧进程退出且**非用户停止**时，端口仍有服务且
+/// 能找到监听进程 → 接管该 pid；否则不接管（正常退出/external 兜底由调用方处理）。
+pub fn decide_takeover(was_stopped: bool, port_alive: bool, pid_on_port: Option<u32>) -> Option<u32> {
+    if was_stopped || !port_alive {
+        return None;
+    }
+    pid_on_port
+}
+
+/// 组合式探测：端口健康 + 按端口定位新进程（供 wait 线程调用）。
+/// health 探测通过说明端口上已有 HTTP 服务（新 DSH 已起来），find_pid_on_port
+/// 给出其 pid；两处竞态窗口由调用方的重试循环覆盖。
+pub fn takeover_pid(port: u16, was_stopped: bool) -> Option<u32> {
+    let probe = format!("http://127.0.0.1:{port}");
+    decide_takeover(was_stopped, health(&probe), find_pid_on_port(port))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1690,11 +1714,15 @@ mod tests {
         assert_eq!(dsh_compat(Some("0.1.1-rc.2")).status, "ok");
         assert_eq!(dsh_compat(Some("0.1.0-rc.8")).status, "below-min");
         assert_eq!(dsh_compat(Some("0.1.5-alpha.2")).status, "ok");
-        assert_eq!(dsh_compat(Some("0.2.0")).status, "unverified-newer");
-        assert_eq!(dsh_compat(Some("0.1.6")).status, "unverified-newer");
+        assert_eq!(dsh_compat(Some("0.2.0")).status, "ok");
+        assert_eq!(dsh_compat(Some("0.1.6")).status, "ok");
+        assert_eq!(dsh_compat(Some("0.3.0-rc.4")).status, "ok");
+        assert_eq!(dsh_compat(Some("0.3.1")).status, "unverified-newer");
+        assert_eq!(dsh_compat(Some("0.4.0")).status, "unverified-newer");
         assert_eq!(dsh_compat(None).status, "unknown");
         assert_eq!(dsh_compat(Some("latest")).status, "unknown");
         // compat 里同时带出协议，便于面板/排查。
+        assert_eq!(dsh_compat(Some("0.3.0-rc.4")).protocol, "remote-mux");
         assert_eq!(dsh_compat(Some("0.1.5-rc.1")).protocol, "remote-mux");
         assert_eq!(dsh_compat(Some("0.1.1-rc.2")).protocol, "legacy-events");
     }
@@ -2045,5 +2073,17 @@ mod tests {
         std::fs::create_dir_all(&empty).unwrap();
         assert!(dsh_bin(empty.to_str().unwrap()).is_none());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn decide_takeover_rules() {
+        // 用户主动停止 → 不接管。
+        assert_eq!(decide_takeover(true, true, Some(42)), None);
+        // 端口已死 → 不接管。
+        assert_eq!(decide_takeover(false, false, Some(42)), None);
+        // 端口活但找不到进程 → 不接管（external 兜底）。
+        assert_eq!(decide_takeover(false, true, None), None);
+        // 端口活 + 找到新进程 → 接管。
+        assert_eq!(decide_takeover(false, true, Some(99)), Some(99));
     }
 }

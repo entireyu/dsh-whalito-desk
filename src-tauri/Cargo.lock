@@ -962,7 +962,7 @@ dependencies = [
 
 [[package]]
 name = "dsh-launcher"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "arboard",
  "dirs",
@@ -975,6 +975,7 @@ dependencies = [
  "tungstenite",
  "ureq",
  "webview2-com",
+ "windows",
  "windows-core 0.61.2",
  "winreg 0.52.0",
  "zip",

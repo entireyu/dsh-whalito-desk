@@ -1,6 +1,6 @@
 [package]
 name = "dsh-launcher"
-version = "0.5.3"
+version = "0.6.0"
 description = "鲸仔（Whalito）— DeepSeek Harness 一键安装与启动桌面助手"
 authors = ["dsh-launcher"]
 license = "MIT"
@@ -38,6 +38,7 @@ arboard = "3"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage"] }
 # WebView2 会话 cookie 注入（与 tauri/wry 同一版本，见 webview_cookie.rs）
 webview2-com = "0.38"
 windows-core = "0.61"

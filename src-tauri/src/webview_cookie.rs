@@ -65,7 +65,7 @@ fn inject_windows(app: &AppHandle, pair: &str) {
     let (name, value) = (name.to_string(), value.to_string());
     let window_for_main = window.clone();
     let _ = window.run_on_main_thread(move || {
-        window_for_main.with_webview(move |platform| {
+        let _ = window_for_main.with_webview(move |platform| {
             inject_into_controller(&platform, &name, &value);
         });
     });
@@ -79,10 +79,8 @@ fn inject_into_controller(
     name: &str,
     value: &str,
 ) {
-    use webview2_com::Microsoft::Web::WebView2::Win32::{
-        COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE, ICoreWebView2_2,
-    };
-    use windows_core::{HSTRING, Interface as _};
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_2;
+    use windows_core::Interface as _;
 
     let controller = platform.controller();
     let Ok(core) = (unsafe { controller.CoreWebView2() }) else {
@@ -92,6 +90,38 @@ fn inject_into_controller(
         return;
     };
     // COM 调用均为 unsafe（windows-rs 绑定）；整个写入过程放在同一 unsafe 块。
+    write_cookie(&core2, name, value);
+}
+
+/// 已知 `name=value` 会话 cookie 对，直接同步写入 CookieManager（须在 UI 线程调用）。
+#[cfg(windows)]
+pub(crate) fn inject_pair_sync(
+    core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+    pair: &str,
+) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_2;
+    use windows_core::Interface as _;
+    let Some((name, value)) = pair.split_once('=') else {
+        return;
+    };
+    if name.is_empty() || value.is_empty() {
+        return;
+    }
+    let Ok(core2) = core.cast::<ICoreWebView2_2>() else {
+        return;
+    };
+    write_cookie(&core2, name, value);
+}
+
+#[cfg(windows)]
+fn write_cookie(
+    core2: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_2,
+    name: &str,
+    value: &str,
+) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE;
+    use windows_core::HSTRING;
+
     let Ok(manager) = (unsafe { core2.CookieManager() }) else {
         return;
     };

@@ -1157,13 +1157,6 @@
               var actionBtn;
               if (p.builtin) {
                 actionBtn = h('span', { key: 'builtin-' + p.id, style: styles.hint }, '内置（不可禁用）');
-              } else if (p.installable && !p.installed) {
-                actionBtn = h('button', {
-                  key: 'install-' + p.id,
-                  type: 'button',
-                  style: presetActiveStyle,
-                  onClick: function () { sendAction('install-market'); },
-                }, '安装');
               } else {
                 actionBtn = h('button', {
                   key: 'toggle-' + p.id,

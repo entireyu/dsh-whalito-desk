@@ -1,12 +1,12 @@
 mod commands;
 mod dshpath;
-mod market;
 mod pet;
 mod pet_style;
 mod settings_plugin;
 mod state;
 mod update;
 mod webview_cookie;
+mod webview_request;
 
 use std::sync::atomic::Ordering;
 
@@ -149,8 +149,6 @@ pub fn run() {
             settings_plugin::bridge_diag,
             settings_plugin::plugins_status,
             settings_plugin::toggle_plugin,
-            market::sync_market_plugin,
-            market::market_status,
             dshpath::dsh_path_status,
             dshpath::dsh_path_toggle,
             pet::show_main_window,
@@ -181,15 +179,22 @@ pub fn run() {
                 *st.settings.lock().unwrap() = settings;
             }
 
+            // 主窗口与桌宠显式共用干净的应用专属 WebView2 数据目录（默认 EBWebView 若被
+            // 残留 WebView2 进程锁定会导致 CreateEnvironment 失败、窗口创建后被销毁）。
+            // DSH 会话 cookie 由 webview_cookie / webview_request 自动重新注入。
+            let webview_data_dir = app.path().local_data_dir()?.join("webview2");
+            if let Some(main_cfg) = app.config().app.windows.iter().find(|w| w.label == "main") {
+                WebviewWindowBuilder::from_config(&handle, main_cfg)?
+                    .data_directory(webview_data_dir.clone())
+                    .build()?;
+            }
+
+            // DSH ≥ 0.3.0 对跨站 iframe 导航一律 403；在主窗口 WebView2 上
+            // 对本机文档导航做同源接管（SetResponse），避免跨站 Sec-Fetch-Site 触发 403。
+            crate::webview_request::install(&handle);
+
             // 幂等同步鲸仔设置分区插件到 web profile（启动服务器前还会再同步一次）。
             let _ = crate::settings_plugin::ensure_settings_plugin(&handle);
-            // 幂等准备插件市场（dsh-market）：首次启动前装好，DSH 设置页即见
-            // 「插件市场」；失败只记日志（best-effort），不阻断应用启动。
-            {
-                let st = app.state::<AppState>();
-                let shared = commands::Shared::from_state(&st);
-                let _ = crate::market::ensure_market_plugin(&handle, &shared);
-            }
 
             // 测试构建：窗口标题加标记，便于区分两个共存实例。
             if crate::state::TEST_BUILD {
@@ -218,6 +223,7 @@ pub fn run() {
                 .skip_taskbar(true)
                 .shadow(false)
                 .visible(false)
+                .data_directory(webview_data_dir)
                 .build()?;
 
             // 定位：优先样式契约中的自定义位置，否则默认主屏右下角。
